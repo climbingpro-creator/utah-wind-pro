@@ -54,7 +54,7 @@ export default function UtahRoads() {
   const [sampleElevation, setSampleElevation] = useState(null);
   const [cameras, setCameras] = useState([]);
   const [cameraState, setCameraState] = useState('loading');
-  const [windField, setWindField] = useState(true);
+  const [windField, setWindField] = useState(false);
   const [terrain3d, setTerrain3d] = useState(false);
 
   useEffect(() => {
@@ -260,7 +260,7 @@ export default function UtahRoads() {
             <span>Blue ring is a camera. Click it.</span>
             <span>The colored line is the road. Click it.</span>
             <span>Arrow is wind, 2 mph and up</span>
-            <span>Zoom in and the flow bends around a hill. In the lee of a peak it turns back. The ground does not add speed.</span>
+            <span>The flow stays off until you turn Field on. Zoomed in, it bends around a hill. In the lee of a peak it turns back. The ground does not add speed.</span>
           </p>
         </div>
       </div>

@@ -237,24 +237,10 @@ export default function RoadConditionMap({
   const [roadPick, setRoadPick] = useState(null);
   const [cameraPick, setCameraPick] = useState(null);
   const [highways, setHighways] = useState(null);
-  const [flowOn, setFlowOn] = useState(false);
   const stations = stationsProp ?? ownStations;
   const sampleElevation = sampleProp ?? ownSample;
   const selected = selectedProp !== undefined ? selectedProp : innerSelected;
   const onSelect = onSelectProp || setInnerSelected;
-
-  useEffect(() => {
-    if (!mapObj || frame) return undefined;
-    let stop = false;
-    const start = () => { if (!stop) setFlowOn(true); };
-    const idleId = window.requestIdleCallback?.(start, { timeout: 900 });
-    const timer = idleId == null ? window.setTimeout(start, 600) : null;
-    return () => {
-      stop = true;
-      if (idleId != null) window.cancelIdleCallback?.(idleId);
-      if (timer != null) window.clearTimeout(timer);
-    };
-  }, [mapObj, frame]);
 
   useEffect(() => {
     if (!mapObj || frame) return;
@@ -477,7 +463,7 @@ export default function RoadConditionMap({
       <NavigationControl position="bottom-right" showCompass={false} />
       <WindStreamLayer
         map={mapObj}
-        enabled={!!mapObj && windField && (!!frame || flowOn)}
+        enabled={!!mapObj && windField}
         sampleElevation={sampleElevation}
         stations={windStations}
       />
