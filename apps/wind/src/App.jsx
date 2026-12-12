@@ -115,7 +115,8 @@ function AppShell() {
     );
   }
 
-  if (hash === '#roads' || hash === '#udot') {
+  const route = hash.split('?')[0];
+  if (route === '#roads' || route === '#udot') {
     return (
       <Suspense fallback={<div className="flex items-center justify-center min-h-screen text-white/50">Loading Utah roads...</div>}>
         <UtahRoads />

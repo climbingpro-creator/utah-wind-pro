@@ -3,6 +3,7 @@ import MapGL, { Source, Layer, Popup, NavigationControl } from 'react-map-gl/map
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { camerasForMeter, camerasNearMeters } from '../../lib/roadCameras';
+import { applyRoadShare, clearRoadShare, roadShareUrl } from '../../lib/roadShare';
 import { normalizeStation, roadHazardSentence, roadLines, surfaceKind, windCarries } from '../../lib/roadState';
 import { traceRoadLines } from '../../lib/roadTrace';
 import { classifyTerrain, pathCrosses } from '../../lib/terrainWind';
@@ -130,6 +131,51 @@ function CameraShot({ camera }) {
   );
 }
 
+function CopyPlaceLink({ kind, id }) {
+  const [note, setNote] = useState('');
+  return (
+    <button
+      type="button"
+      className="font-semibold text-sky-700"
+      onClick={() => {
+        const url = roadShareUrl(kind, id);
+        applyRoadShare(kind, id);
+        const show = (text) => {
+          setNote(text);
+          window.setTimeout(() => setNote(''), 4000);
+        };
+        const fallback = () => {
+          try {
+            const box = document.createElement('textarea');
+            box.value = url;
+            box.setAttribute('readonly', '');
+            box.style.position = 'fixed';
+            box.style.left = '-9999px';
+            document.body.appendChild(box);
+            box.select();
+            const ok = document.execCommand('copy');
+            box.remove();
+            show(ok ? 'Link copied' : url);
+          } catch {
+            show(url);
+          }
+        };
+        if (!navigator.clipboard?.writeText) {
+          fallback();
+          return;
+        }
+        const write = navigator.clipboard.writeText(url);
+        const slow = new Promise((_, reject) => {
+          window.setTimeout(() => reject(new Error('slow')), 700);
+        });
+        Promise.race([write, slow]).then(() => show('Link copied')).catch(fallback);
+      }}
+    >
+      {note || 'Copy link'}
+    </button>
+  );
+}
+
 function MeterCameras({ meter, cameras, cameraState, onOpen }) {
   if (cameraState === 'off') return null;
   if (cameraState === 'loading') {
@@ -224,6 +270,10 @@ export default function RoadConditionMap({
   cameraState = 'off',
   windField = true,
   terrain3d = false,
+  share = null,
+  shareLinks = false,
+  metersReady = false,
+  camerasReady = false,
   selected: selectedProp,
   onSelect: onSelectProp,
   sampleElevation: sampleProp = null,
@@ -237,6 +287,10 @@ export default function RoadConditionMap({
   const [roadPick, setRoadPick] = useState(null);
   const [cameraPick, setCameraPick] = useState(null);
   const [highways, setHighways] = useState(null);
+  const [roadsReady, setRoadsReady] = useState(false);
+  const [shareMiss, setShareMiss] = useState('');
+  const shareHold = useRef(Boolean(share?.id));
+  const appliedShare = useRef('');
   const stations = stationsProp ?? ownStations;
   const sampleElevation = sampleProp ?? ownSample;
   const selected = selectedProp !== undefined ? selectedProp : innerSelected;
@@ -252,9 +306,15 @@ export default function RoadConditionMap({
     fetch('/utah-highways.json')
       .then(resp => (resp.ok ? resp.json() : null))
       .then(body => {
-        if (!cancel && body && typeof body === 'object') setHighways(body);
+        if (cancel) return;
+        setHighways(body && typeof body === 'object' ? body : {});
+        setRoadsReady(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (cancel) return;
+        setHighways({});
+        setRoadsReady(true);
+      });
     return () => { cancel = true; };
   }, []);
 
@@ -362,8 +422,128 @@ export default function RoadConditionMap({
     })),
   }), [carries]);
 
+  useEffect(() => {
+    if (!shareLinks || frame) return;
+    const key = share?.id ? `${share.kind}:${share.id}` : '';
+    if (!key) {
+      if (appliedShare.current) {
+        appliedShare.current = '';
+        shareHold.current = false;
+        setCameraPick(null);
+        setRoadPick(null);
+        onSelect(null);
+        setShareMiss('');
+      }
+      return;
+    }
+    if (appliedShare.current !== key) shareHold.current = true;
+  }, [share, shareLinks, frame, onSelect]);
+
+  useEffect(() => {
+    if (!shareLinks || frame) return;
+    if (cameraPick?.id) {
+      applyRoadShare('camera', cameraPick.id);
+      return;
+    }
+    if (selected?.id) {
+      applyRoadShare('meter', selected.id);
+      return;
+    }
+    if (roadPick?.id) {
+      applyRoadShare('road', roadPick.id);
+      return;
+    }
+    if (shareHold.current) return;
+    clearRoadShare();
+  }, [shareLinks, frame, cameraPick, selected, roadPick]);
+
+  useEffect(() => {
+    if (frame || !share?.id || !mapObj) return;
+    const key = `${share.kind}:${share.id}`;
+    if (appliedShare.current === key) return;
+
+    if (share.kind === 'meter') {
+      if (!metersReady) return;
+      const found = (stations || []).find(s => s.id === share.id);
+      appliedShare.current = key;
+      shareHold.current = false;
+      if (!found) {
+        setCameraPick(null);
+        setRoadPick(null);
+        onSelect(null);
+        setShareMiss('That wind meter is not on this map.');
+        return;
+      }
+      setShareMiss('');
+      setCameraPick(null);
+      setRoadPick(null);
+      onSelect(found);
+      mapObj.easeTo({ center: [found.lon, found.lat], zoom: Math.max(mapObj.getZoom(), 11.5), duration: 500 });
+      return;
+    }
+
+    if (share.kind === 'camera') {
+      if (!camerasReady || !metersReady) return;
+      appliedShare.current = key;
+      shareHold.current = false;
+      if (cameraState === 'unavailable') {
+        setCameraPick(null);
+        setRoadPick(null);
+        onSelect(null);
+        setShareMiss('Camera list unavailable.');
+        return;
+      }
+      const cam = nearCameras.find(item => item.id === share.id);
+      if (!cam) {
+        setCameraPick(null);
+        setRoadPick(null);
+        onSelect(null);
+        setShareMiss('That camera is not on this map.');
+        return;
+      }
+      setShareMiss('');
+      setRoadPick(null);
+      onSelect(null);
+      setCameraPick(cam);
+      mapObj.easeTo({ center: [cam.lon, cam.lat], zoom: Math.max(mapObj.getZoom(), 12.5), duration: 500 });
+      return;
+    }
+
+    if (share.kind === 'road') {
+      if (!metersReady || !roadsReady) return;
+      const seg = segments.find(item => item.id === share.id);
+      appliedShare.current = key;
+      shareHold.current = false;
+      if (!seg?.coordinates?.length) {
+        setCameraPick(null);
+        setRoadPick(null);
+        onSelect(null);
+        setShareMiss('That road is not on this map.');
+        return;
+      }
+      setShareMiss('');
+      setCameraPick(null);
+      onSelect(null);
+      setRoadPick(seg);
+      const lngs = seg.coordinates.map(point => point[0]);
+      const lats = seg.coordinates.map(point => point[1]);
+      mapObj.fitBounds(
+        [[Math.min(...lngs), Math.min(...lats)], [Math.max(...lngs), Math.max(...lats)]],
+        { padding: 72, duration: 500, pitch: 0 },
+      );
+    }
+  }, [
+    share, mapObj, frame, stations, nearCameras, segments,
+    metersReady, camerasReady, roadsReady, cameraState, onSelect,
+  ]);
+
   return (
     <div className="relative h-full min-h-0 w-full">
+    {shareMiss && (
+      <div className="absolute left-2 right-2 top-2 z-30 mx-auto max-w-md rounded-lg bg-slate-950/95 px-3 py-2 text-sm text-slate-100">
+        {shareMiss}
+      </div>
+    )}
     <MapGL
       ref={mapRef}
       initialViewState={frame ? {
@@ -578,6 +758,7 @@ export default function RoadConditionMap({
             <p className="font-semibold">{roadPick.route}</p>
             <p>{roadHazardSentence(roadPick)}</p>
             <p className="mt-1">{roadPick.from} to {roadPick.to}</p>
+            {shareLinks && <p className="mt-1"><CopyPlaceLink kind="road" id={roadPick.id} /></p>}
           </div>
         </Popup>
       )}
@@ -599,6 +780,7 @@ export default function RoadConditionMap({
                 ? 'Wind Data Unavailable'
                 : `${Math.round(selected.speed)} mph${selected.gust == null ? '' : `, gust ${Math.round(selected.gust)}`}${selected.dir == null ? '' : ` from ${Math.round(selected.dir)}°`}`}
             </p>
+            {shareLinks && <p className="mt-1"><CopyPlaceLink kind="meter" id={selected.id} /></p>}
             <MeterCameras
               meter={selected}
               cameras={cameras}
@@ -623,14 +805,17 @@ export default function RoadConditionMap({
                 : `${cameraPick.miles} mi from ${cameraPick.station}`}
             </p>
           </div>
-          <button
-            type="button"
-            aria-label="Close camera"
-            className="shrink-0 rounded px-2 py-0.5 text-lg leading-none text-slate-500"
-            onClick={() => setCameraPick(null)}
-          >
-            ×
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {shareLinks && <CopyPlaceLink kind="camera" id={cameraPick.id} />}
+            <button
+              type="button"
+              aria-label="Close camera"
+              className="shrink-0 rounded px-2 py-0.5 text-lg leading-none text-slate-500"
+              onClick={() => setCameraPick(null)}
+            >
+              ×
+            </button>
+          </div>
         </div>
         <CameraShot camera={cameraPick} />
       </div>

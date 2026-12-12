@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import RoadConditionMap from '../components/map/RoadConditionMap';
 import { useTheme } from '../context/ThemeContext';
 import { camerasNearMeters } from '../lib/roadCameras';
+import { roadShareTarget } from '../lib/roadShare';
 import { fetchAirportVisibility, fetchPassGrids } from '../lib/roadForecast';
 import {
   carrySentence,
@@ -41,6 +42,16 @@ function Chip({ kicker, call, dark }) {
   );
 }
 
+function useRoadShare() {
+  const [share, setShare] = useState(() => roadShareTarget(window.location.hash));
+  useEffect(() => {
+    const onHash = () => setShare(roadShareTarget(window.location.hash));
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+  return share;
+}
+
 export default function UtahRoads() {
   const { theme } = useTheme();
   const dark = theme !== 'light';
@@ -55,6 +66,7 @@ export default function UtahRoads() {
   const [cameras, setCameras] = useState([]);
   const [cameraState, setCameraState] = useState('loading');
   const [windField, setWindField] = useState(false);
+  const share = useRoadShare();
   const [terrain3d, setTerrain3d] = useState(false);
 
   useEffect(() => {
@@ -240,6 +252,10 @@ export default function UtahRoads() {
           sampleElevation={sampleElevation}
           windField={windField}
           terrain3d={terrain3d}
+          share={share}
+          shareLinks
+          metersReady={stationState === 'ready' || stationState === 'unavailable'}
+          camerasReady={cameraState !== 'loading'}
         />
         <div className={`pointer-events-none absolute bottom-3 left-3 max-w-[280px] rounded-lg border px-2 py-1.5 text-[11px] leading-snug ${dark ? 'border-slate-700 bg-slate-950/90 text-slate-200' : 'border-slate-200 bg-white/95 text-slate-700'}`}>
           <p>{liveCount ? `${liveCount} live road meters` : 'Road meters loading'}</p>
@@ -261,6 +277,7 @@ export default function UtahRoads() {
             <span>The colored line is the road. Click it.</span>
             <span>Arrow is wind, 2 mph and up</span>
             <span>The flow stays off until you turn Field on. Zoomed in, it bends around a hill. In the lee of a peak it turns back. The ground does not add speed.</span>
+            <span>Copy link on a meter, a road, or a camera sends that place.</span>
           </p>
         </div>
       </div>
