@@ -47,6 +47,24 @@ function udotRoadsDev() {
           }
           return
         }
+        if (url.includes('source=udot-cameras')) {
+          try {
+            const env = loadEnv(server.config.mode, path.resolve(__dirname, '../..'), '')
+            const { fetchUdotCameras } = await import('../../api/lib/udotCameras.js')
+            const cameras = await fetchUdotCameras(env.UDOT_API_KEY)
+            res.statusCode = 200
+            res.setHeader('Content-Type', 'application/json')
+            res.setHeader('Cache-Control', 'public, max-age=120')
+            res.end(JSON.stringify({ cameraCount: cameras.length, cameras }))
+          } catch (err) {
+            res.statusCode = err.code === 'NO_KEY' ? 500 : 502
+            res.setHeader('Content-Type', 'application/json')
+            res.end(JSON.stringify({
+              error: err.code === 'NO_KEY' ? 'UDOT_API_KEY not configured' : 'UDOT camera feed failed',
+            }))
+          }
+          return
+        }
         if (!url.includes('source=udot-roads')) return next()
         try {
           const env = loadEnv(server.config.mode, path.resolve(__dirname, '../..'), '')

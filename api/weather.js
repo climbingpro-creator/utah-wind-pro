@@ -36,6 +36,7 @@ import { checkRateLimit } from './lib/redis.js';
 import { discoverAndFetchMulti } from './lib/nwsDiscovery.js';
 
 import { fetchUdotRoadStations } from './lib/udotRoadsFeed.js';
+import { fetchUdotCameras } from './lib/udotCameras.js';
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -85,8 +86,10 @@ export default async function handler(req, res) {
       return await handleStationsDense(res, req.query);
     } else if (source === 'udot-roads') {
       return await handleUdotRoads(res);
+    } else if (source === 'udot-cameras') {
+      return await handleUdotCameras(res);
     } else {
-      return res.status(400).json({ error: 'Invalid source. Use: ambient, ambient-history, radial, radial-multi, synoptic, synoptic-radial, synoptic-history, wu-nearby, wu-pws, wu-pws-history, wu-pws-dense, stations-dense, udot-roads' });
+      return res.status(400).json({ error: 'Invalid source. Use: ambient, ambient-history, radial, radial-multi, synoptic, synoptic-radial, synoptic-history, wu-nearby, wu-pws, wu-pws-history, wu-pws-dense, stations-dense, udot-roads, udot-cameras' });
     }
   } catch (error) {
     console.error(`[API Proxy] ${source} error:`, error.message);
@@ -106,6 +109,19 @@ async function handleUdotRoads(res) {
     const status = err.code === 'NO_KEY' ? 500 : 502;
     return res.status(status).json({
       error: err.code === 'NO_KEY' ? 'UDOT_API_KEY not configured' : 'UDOT feed failed',
+    });
+  }
+}
+
+async function handleUdotCameras(res) {
+  try {
+    const cameras = await fetchUdotCameras(process.env.UDOT_API_KEY);
+    res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate=600');
+    return res.status(200).json({ cameraCount: cameras.length, cameras });
+  } catch (err) {
+    const status = err.code === 'NO_KEY' ? 500 : 502;
+    return res.status(status).json({
+      error: err.code === 'NO_KEY' ? 'UDOT_API_KEY not configured' : 'UDOT camera feed failed',
     });
   }
 }

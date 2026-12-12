@@ -175,14 +175,25 @@ describe('the one-screen call', () => {
     expect(grid.detail).toContain('Forecast grid');
   });
 
-  it('reads the next six hours of a pass grid without inventing a missing hour', () => {
+  it('uses future valid hours across midnight and rejects incomplete series', () => {
+    const now = Date.parse('2026-11-06T06:45:00Z');
+    const first = Date.parse('2026-11-06T06:00:00Z') / 1000;
     const grid = summarizePassGrid(
       { id: 'sardine', name: 'Sardine Summit', lat: 41.55, lng: -111.95 },
-      { hourly: { snowfall: [0.1, null, 0.2], precipitation: [0], temperature_2m: [30, 28], wind_gusts_10m: [10, 42], visibility: [1609, null] } },
+      { hourly: {
+        time: Array.from({ length: 8 }, (_, i) => first + i * 3600),
+        snowfall: [9, 9, 0.1, 0, 0.2, 0, 0, 0],
+        rain: [9, 9, 0, 0, 0, 0, 0, 0],
+        showers: [9, 9, 0.1, 0, 0, 0, 0, 0],
+        temperature_2m: [5, 5, 30, 28, 30, 30, 30, 30],
+        wind_gusts_10m: [99, 99, 10, 42, 10, 10, 10, 10],
+        visibility: [1, 1, 1609, null, 1609, 1609, 1609, 1609],
+      } }, now,
     );
     expect(grid.snowNext6).toBeCloseTo(0.3);
+    expect(grid.rainNext6).toBeCloseTo(0.1);
     expect(grid.tempMinNext6).toBe(28);
     expect(grid.gustMaxNext6).toBe(42);
-    expect(grid.visMinMilesNext6).toBeCloseTo(1, 1);
+    expect(grid.visMinMilesNext6).toBeNull();
   });
 });

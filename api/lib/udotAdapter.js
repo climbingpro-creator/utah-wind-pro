@@ -6,7 +6,7 @@
  * https://dev.udottraffic.utah.gov/developers/doc
  */
 
-const UDOT_BASE = 'https://www.udottraffic.utah.gov/api/v2/get/weatherstations';
+import { fetchUdotRoadStations } from './udotRoadsFeed.js';
 
 const COMPASS_TO_DEG = {
   N: 0, NNE: 22.5, NE: 45, ENE: 67.5,
@@ -52,10 +52,6 @@ const SYNOPTIC_TO_UDOT_NAME = {
 
 const UDOT_STATION_IDS = new Set(Object.keys(SYNOPTIC_TO_UDOT_NAME));
 
-let cachedUdotData = null;
-let lastUdotFetch = 0;
-const UDOT_CACHE_MS = 30_000;
-
 function isUdotStation(stid) {
   return UDOT_STATION_IDS.has(stid);
 }
@@ -99,30 +95,11 @@ function convertUdotToSynoptic(udotStation, synopticId) {
   };
 }
 
-async function fetchAllUdotStations(apiKey) {
-  const now = Date.now();
-  if (cachedUdotData && now - lastUdotFetch < UDOT_CACHE_MS) {
-    return cachedUdotData;
-  }
-
-  const url = `${UDOT_BASE}?key=${apiKey}&format=json`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(10000) });
-  if (!resp.ok) {
-    console.error(`[UDOT] API returned ${resp.status}`);
-    return cachedUdotData || [];
-  }
-
-  const data = await resp.json();
-  cachedUdotData = Array.isArray(data) ? data : [];
-  lastUdotFetch = now;
-  return cachedUdotData;
-}
-
 async function fetchUdotLatest(stationIds, apiKey) {
   if (!apiKey) return [];
 
   try {
-    const allStations = await fetchAllUdotStations(apiKey);
+    const allStations = await fetchUdotRoadStations(apiKey);
     const results = [];
 
     for (const synId of stationIds) {
@@ -133,8 +110,8 @@ async function fetchUdotLatest(stationIds, apiKey) {
     }
 
     return results;
-  } catch (err) {
-    console.error('[UDOT] fetch error:', err.message);
+  } catch {
+    console.error('[UDOT] upstream catalog unavailable');
     return [];
   }
 }

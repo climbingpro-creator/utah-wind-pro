@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import RoadConditionMap from '../components/map/RoadConditionMap';
 import { useTheme } from '../context/ThemeContext';
+import { camerasNearMeters } from '../lib/roadCameras';
 import { fetchAirportVisibility, fetchPassGrids } from '../lib/roadForecast';
 import {
   carrySentence,
@@ -14,6 +15,15 @@ import {
 } from '../lib/roadState';
 import { classifyTerrain } from '../lib/terrainWind';
 import { loadUtahElevation } from '../lib/terrariumSampler';
+
+function whenIdle(fn, timeout) {
+  if (typeof window.requestIdleCallback === 'function') {
+    const id = window.requestIdleCallback(fn, { timeout });
+    return () => window.cancelIdleCallback(id);
+  }
+  const id = window.setTimeout(fn, Math.min(timeout, 1200));
+  return () => window.clearTimeout(id);
+}
 
 function tone(status, dark) {
   if (status === 'open') return dark ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-100' : 'border-emerald-200 bg-emerald-50 text-emerald-950';
@@ -42,6 +52,10 @@ export default function UtahRoads() {
   const [visState, setVisState] = useState('loading');
   const [selected, setSelected] = useState(null);
   const [sampleElevation, setSampleElevation] = useState(null);
+  const [cameras, setCameras] = useState([]);
+  const [cameraState, setCameraState] = useState('loading');
+  const [windField, setWindField] = useState(true);
+  const [terrain3d, setTerrain3d] = useState(false);
 
   useEffect(() => {
     let cancel = false;
@@ -69,13 +83,20 @@ export default function UtahRoads() {
   }, []);
 
   useEffect(() => {
+    const narrow = window.matchMedia('(max-width: 800px)').matches;
+    if (narrow) return undefined;
     let cancel = false;
-    loadUtahElevation()
-      .then(sample => {
-        if (!cancel && sample) setSampleElevation(() => sample);
-      })
-      .catch(() => {});
-    return () => { cancel = true; };
+    const stop = whenIdle(() => {
+      loadUtahElevation()
+        .then(sample => {
+          if (!cancel && sample) setSampleElevation(() => sample);
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => {
+      cancel = true;
+      stop();
+    };
   }, []);
 
   const carries = useMemo(() => windCarries(stations).map(carry => ({
@@ -91,30 +112,54 @@ export default function UtahRoads() {
 
   useEffect(() => {
     let cancel = false;
-    fetchPassGrids()
-      .then(rows => {
-        if (cancel) return;
-        setGrids(rows);
-        setGridState(rows.length ? 'ready' : 'unavailable');
-      })
-      .catch(() => {
-        if (!cancel) setGridState('unavailable');
-      });
-    return () => { cancel = true; };
+    const stop = whenIdle(() => {
+      fetchPassGrids()
+        .then(rows => {
+          if (cancel) return;
+          setGrids(rows);
+          setGridState(rows.length ? 'ready' : 'unavailable');
+        })
+        .catch(() => {
+          if (!cancel) setGridState('unavailable');
+        });
+      fetchAirportVisibility()
+        .then(rows => {
+          if (cancel) return;
+          setAirports(rows);
+          setVisState('ready');
+        })
+        .catch(() => {
+          if (!cancel) setVisState('unavailable');
+        });
+    }, 1800);
+    return () => {
+      cancel = true;
+      stop();
+    };
   }, []);
 
   useEffect(() => {
     let cancel = false;
-    fetchAirportVisibility()
-      .then(rows => {
-        if (cancel) return;
-        setAirports(rows);
-        setVisState('ready');
-      })
-      .catch(() => {
-        if (!cancel) setVisState('unavailable');
-      });
-    return () => { cancel = true; };
+    const stop = whenIdle(() => {
+      fetch('/api/weather?source=udot-cameras')
+        .then(resp => resp.json().then(body => ({ ok: resp.ok, body })))
+        .then(({ ok, body }) => {
+          if (cancel) return;
+          if (!ok || !Array.isArray(body.cameras)) {
+            setCameraState('unavailable');
+            return;
+          }
+          setCameras(body.cameras);
+          setCameraState('ready');
+        })
+        .catch(() => {
+          if (!cancel) setCameraState('unavailable');
+        });
+    }, 1600);
+    return () => {
+      cancel = true;
+      stop();
+    };
   }, []);
 
   const surface = stationState === 'loading'
@@ -135,6 +180,10 @@ export default function UtahRoads() {
     : visibilityCall({ meters: airports, grids: gridState === 'ready' ? grids : [] });
   const headline = roadHeadline({ surface, plow, wind, vis, carries });
   const liveCount = stations.filter(s => !s.stale).length;
+  const cameraCount = useMemo(
+    () => camerasNearMeters(cameras, stations).length,
+    [cameras, stations],
+  );
 
   const page = dark ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900';
   const bar = dark ? 'border-slate-800 bg-slate-950/95' : 'border-slate-200 bg-white/95';
@@ -144,6 +193,22 @@ export default function UtahRoads() {
       <header className={`flex h-12 shrink-0 items-center justify-between border-b px-3 ${bar}`}>
         <p className="min-w-0 truncate text-sm font-extrabold tracking-tight text-sky-500">LiftForecast · Utah roads</p>
         <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-pressed={windField}
+            onClick={() => setWindField(on => !on)}
+            className={`rounded-lg px-2 py-1 text-xs font-semibold ${windField ? 'bg-sky-500/20 text-sky-400' : 'opacity-70'}`}
+          >
+            {windField ? 'Field on' : 'Field off'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={terrain3d}
+            onClick={() => setTerrain3d(on => !on)}
+            className={`rounded-lg px-2 py-1 text-xs font-semibold ${terrain3d ? 'bg-sky-500/20 text-sky-400' : 'opacity-70'}`}
+          >
+            {terrain3d ? '3D on' : '3D off'}
+          </button>
           <button type="button" onClick={() => { window.location.hash = '#farm'; }} className="rounded-lg px-2 py-1 text-xs">Farm</button>
           <button type="button" onClick={() => { window.location.hash = ''; }} className="rounded-lg px-2 py-1 text-xs">Wind</button>
         </div>
@@ -168,17 +233,31 @@ export default function UtahRoads() {
         <RoadConditionMap
           stations={stations}
           carries={carries}
+          cameras={cameras}
+          cameraState={cameraState}
           selected={selected}
           onSelect={setSelected}
           sampleElevation={sampleElevation}
+          windField={windField}
+          terrain3d={terrain3d}
         />
         <div className={`pointer-events-none absolute bottom-3 left-3 max-w-[280px] rounded-lg border px-2 py-1.5 text-[11px] leading-snug ${dark ? 'border-slate-700 bg-slate-950/90 text-slate-200' : 'border-slate-200 bg-white/95 text-slate-700'}`}>
           <p>{liveCount ? `${liveCount} live road meters` : 'Road meters loading'}</p>
+          <p>
+            {cameraState === 'loading'
+              ? 'Cameras load after the map'
+              : cameraState === 'unavailable'
+                ? 'Camera list unavailable'
+                : cameraCount
+                  ? `${cameraCount} UDOT cameras within 1.5 miles of a meter`
+                  : 'No UDOT camera within 1.5 miles of these meters'}
+          </p>
           <p className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5">
             <span>Green dry</span>
             <span>Amber damp</span>
             <span>Blue wet</span>
             <span>White snow</span>
+            <span>Blue ring is a camera. Click it.</span>
             <span>The colored line is the road. Click it.</span>
             <span>Arrow is wind, 2 mph and up</span>
             <span>Zoom in and the flow bends around a hill. In the lee of a peak it turns back. The ground does not add speed.</span>

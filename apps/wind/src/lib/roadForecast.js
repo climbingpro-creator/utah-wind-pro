@@ -13,12 +13,13 @@ export async function fetchPassGrids(extra = []) {
     const near = places.some(p => Math.abs(p.lat - point.lat) < 0.15 && Math.abs(p.lng - point.lng) < 0.15);
     if (!near) places.push(point);
   }
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${places.map(p => p.lat).join(',')}&longitude=${places.map(p => p.lng).join(',')}&hourly=temperature_2m,precipitation,snowfall,visibility,wind_gusts_10m&temperature_unit=fahrenheit&precipitation_unit=inch&wind_speed_unit=mph&timezone=America%2FDenver&forecast_days=2`;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${places.map(p => p.lat).join(',')}&longitude=${places.map(p => p.lng).join(',')}&hourly=temperature_2m,rain,showers,snowfall,visibility,wind_gusts_10m&temperature_unit=fahrenheit&precipitation_unit=inch&wind_speed_unit=mph&timezone=America%2FDenver&forecast_hours=26&timeformat=unixtime`;
   const resp = await fetch(url);
   if (!resp.ok) return [];
   const body = await resp.json();
   const grids = Array.isArray(body) ? body : [body];
-  return places.map((place, i) => (grids[i] ? summarizePassGrid(place, grids[i]) : null)).filter(Boolean);
+  const now = Date.now();
+  return places.map((place, i) => (grids[i] ? summarizePassGrid(place, grids[i], now) : null)).filter(Boolean);
 }
 
 export async function fetchAirportVisibility(now = Date.now()) {

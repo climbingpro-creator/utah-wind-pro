@@ -5,8 +5,9 @@
  * Nothing in here closes a road.
  */
 
-import { plowCall } from './roadCast';
-import { terrainSentence } from './terrainWind';
+import { summarizeForecastHours, sumForecastRain } from './forecastHours.js';
+import { plowCall } from './roadCast.js';
+import { terrainSentence } from './terrainWind.js';
 
 const COMPASS = {
   N: 0, NNE: 22.5, NE: 45, ENE: 67.5,
@@ -500,6 +501,7 @@ export function roadHeadline({ surface, plow, wind, vis, carries }) {
       detail: surface?.detail || 'The UDOT meters did not come back.',
     };
   }
+  if (plow?.status !== 'open') return plow ?? surface;
   return {
     status: 'open',
     title: 'No plow. Pavement is dry.',
@@ -507,31 +509,18 @@ export function roadHeadline({ surface, plow, wind, vis, carries }) {
   };
 }
 
-function firstNumbers(values, count, pick) {
-  if (!Array.isArray(values)) return null;
-  let chosen = null;
-  let any = false;
-  for (let i = 0; i < count && i < values.length; i++) {
-    const n = typeof values[i] === 'number' && Number.isFinite(values[i]) ? values[i] : null;
-    if (n == null) continue;
-    any = true;
-    chosen = chosen == null ? n : pick(chosen, n);
-  }
-  return any ? chosen : null;
-}
-
-export function summarizePassGrid(place, grid) {
+export function summarizePassGrid(place, grid, now = Date.now()) {
   const hourly = grid?.hourly || {};
-  const visM = firstNumbers(hourly.visibility, 6, Math.min);
+  const visM = summarizeForecastHours(hourly, 'visibility', 6, Math.min, now);
   return {
     id: place.id,
     name: place.name,
     lat: place.lat,
     lng: place.lng,
-    rainNext6: firstNumbers(hourly.precipitation, 6, (a, b) => a + b),
-    snowNext6: firstNumbers(hourly.snowfall, 6, (a, b) => a + b),
-    tempMinNext6: firstNumbers(hourly.temperature_2m, 6, Math.min),
-    gustMaxNext6: firstNumbers(hourly.wind_gusts_10m, 6, Math.max),
+    rainNext6: sumForecastRain(hourly, 6, now),
+    snowNext6: summarizeForecastHours(hourly, 'snowfall', 6, (a, b) => a + b, now),
+    tempMinNext6: summarizeForecastHours(hourly, 'temperature_2m', 6, Math.min, now),
+    gustMaxNext6: summarizeForecastHours(hourly, 'wind_gusts_10m', 6, Math.max, now),
     visMinMilesNext6: visM == null ? null : visM * 0.000621371,
   };
 }

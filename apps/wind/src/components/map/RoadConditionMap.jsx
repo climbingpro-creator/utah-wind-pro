@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import MapGL, { Source, Layer, Popup, NavigationControl } from 'react-map-gl/maplibre';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
+import { camerasForMeter, camerasNearMeters } from '../../lib/roadCameras';
 import { normalizeStation, roadHazardSentence, roadLines, surfaceKind, windCarries } from '../../lib/roadState';
 import { traceRoadLines } from '../../lib/roadTrace';
 import { classifyTerrain, pathCrosses } from '../../lib/terrainWind';
@@ -13,10 +14,13 @@ const BASEMAP_STYLE = 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.j
 const VIEW = {
   longitude: -111.6,
   latitude: 39.4,
-  zoom: 6.6,
-  pitch: 20,
+  zoom: 6.2,
+  pitch: 0,
   bearing: 0,
 };
+
+const FINE_POINTER = typeof window !== 'undefined'
+  && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 
 const UTAH_BOUNDS = [[-114.1, 36.95], [-109.04, 42.05]];
 
@@ -69,6 +73,91 @@ function createWindArrowImage(size = 128) {
   return ctx.getImageData(0, 0, size, size);
 }
 
+function CameraShot({ camera }) {
+  const [viewId, setViewId] = useState(camera.views?.[0]?.id || '');
+  const [failed, setFailed] = useState(false);
+  const [tick, setTick] = useState(() => Date.now());
+  useEffect(() => {
+    setViewId(camera.views?.[0]?.id || '');
+    setFailed(false);
+    setTick(Date.now());
+  }, [camera.id]);
+  useEffect(() => {
+    const timer = window.setInterval(() => setTick(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [camera.id]);
+  const views = camera.views || [];
+  const view = views.find(item => item.id === viewId) || views[0];
+  const src = view ? `${view.url}?lf=${tick}` : '';
+  return (
+    <div className="mt-1">
+      <p className="text-[11px] text-slate-600">UDOT snapshot. It refreshes while this stays open.</p>
+      {failed || !src ? (
+        <p className="mt-1">Camera view unavailable</p>
+      ) : (
+        <img
+          src={src}
+          alt={camera.name || 'UDOT camera'}
+          width={1280}
+          height={720}
+          className="mt-2 max-h-[52vh] w-full rounded bg-slate-950 object-contain"
+          onError={() => setFailed(true)}
+        />
+      )}
+      {views.length > 1 && (
+        <div className="mt-1 flex flex-wrap gap-1">
+          {views.map((item, index) => (
+            <button
+              key={item.id}
+              type="button"
+              className="rounded bg-slate-200 px-1.5 py-0.5"
+              onClick={() => {
+                setViewId(item.id);
+                setFailed(false);
+              }}
+            >
+              {item.label || `View ${index + 1}`}
+            </button>
+          ))}
+        </div>
+      )}
+      {view?.url && (
+        <a className="mt-1 inline-block font-semibold text-sky-700" href={view.url} target="_blank" rel="noreferrer">
+          Open live view
+        </a>
+      )}
+    </div>
+  );
+}
+
+function MeterCameras({ meter, cameras, cameraState, onOpen }) {
+  if (cameraState === 'off') return null;
+  if (cameraState === 'loading') {
+    return <p className="mt-1 text-[11px] text-slate-600">Cameras loading</p>;
+  }
+  if (cameraState === 'unavailable') {
+    return <p className="mt-1">Camera list unavailable</p>;
+  }
+  const near = camerasForMeter(cameras, meter);
+  if (!near.length) return <p className="mt-1">No UDOT camera within 1.5 miles</p>;
+  return (
+    <div className="mt-1 flex flex-col items-start gap-1">
+      {near.map(cam => (
+        <button
+          key={cam.id}
+          type="button"
+          className="text-left font-semibold text-sky-700"
+          onClick={() => onOpen(cam)}
+        >
+          {cam.miles < 0.1
+            ? `Live view at the meter · ${cam.name}`
+            : `Live view · ${cam.miles} mi · ${cam.name}`}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function ensureWindArrowImage(map) {
   if (!map || map.hasImage?.('wind-arrow')) return;
   try {
@@ -78,17 +167,24 @@ function ensureWindArrowImage(map) {
   }
 }
 
-function addTerrain(map) {
-  if (!map || map.getSource('terrain-dem')) return;
+function terrainExaggeration() {
   const ios = typeof navigator !== 'undefined' && /iPad|iPhone|iPod/.test(navigator.userAgent);
-  map.addSource('terrain-dem', {
-    type: 'raster-dem',
-    tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
-    encoding: 'terrarium',
-    tileSize: 256,
-    maxzoom: ios ? 12 : 14,
-  });
-  map.setTerrain({ source: 'terrain-dem', exaggeration: ios ? 0.8 : 1.3 });
+  return ios ? 0.8 : 1.3;
+}
+
+function addTerrain(map) {
+  if (!map) return;
+  const ios = typeof navigator !== 'undefined' && /iPad|iPhone|iPod/.test(navigator.userAgent);
+  if (!map.getSource('terrain-dem')) {
+    map.addSource('terrain-dem', {
+      type: 'raster-dem',
+      tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
+      encoding: 'terrarium',
+      tileSize: 256,
+      maxzoom: ios ? 12 : 14,
+    });
+  }
+  map.setTerrain({ source: 'terrain-dem', exaggeration: terrainExaggeration() });
   if (!map.getLayer('hillshade')) {
     const before = map.getStyle()?.layers?.find(layer => layer.type === 'symbol')?.id;
     map.addLayer({
@@ -104,12 +200,30 @@ function addTerrain(map) {
         'hillshade-illumination-anchor': 'viewport',
       },
     }, before);
+  } else {
+    map.setLayoutProperty('hillshade', 'visibility', 'visible');
   }
+}
+
+function setRoadTerrain(map, on) {
+  if (!map?.getStyle?.()) return;
+  if (on) {
+    addTerrain(map);
+    if (map.getPitch() < 20) map.easeTo({ pitch: 50, duration: 450 });
+    return;
+  }
+  try { map.setTerrain(null); } catch { /* style not ready */ }
+  if (map.getLayer('hillshade')) map.setLayoutProperty('hillshade', 'visibility', 'none');
+  if (map.getPitch() > 5) map.easeTo({ pitch: 0, duration: 350 });
 }
 
 export default function RoadConditionMap({
   stations: stationsProp,
   carries: carriesProp,
+  cameras = [],
+  cameraState = 'off',
+  windField = true,
+  terrain3d = false,
   selected: selectedProp,
   onSelect: onSelectProp,
   sampleElevation: sampleProp = null,
@@ -121,11 +235,31 @@ export default function RoadConditionMap({
   const [ownSample, setOwnSample] = useState(null);
   const [innerSelected, setInnerSelected] = useState(null);
   const [roadPick, setRoadPick] = useState(null);
+  const [cameraPick, setCameraPick] = useState(null);
   const [highways, setHighways] = useState(null);
+  const [flowOn, setFlowOn] = useState(false);
   const stations = stationsProp ?? ownStations;
   const sampleElevation = sampleProp ?? ownSample;
   const selected = selectedProp !== undefined ? selectedProp : innerSelected;
   const onSelect = onSelectProp || setInnerSelected;
+
+  useEffect(() => {
+    if (!mapObj || frame) return undefined;
+    let stop = false;
+    const start = () => { if (!stop) setFlowOn(true); };
+    const idleId = window.requestIdleCallback?.(start, { timeout: 900 });
+    const timer = idleId == null ? window.setTimeout(start, 600) : null;
+    return () => {
+      stop = true;
+      if (idleId != null) window.cancelIdleCallback?.(idleId);
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [mapObj, frame]);
+
+  useEffect(() => {
+    if (!mapObj || frame) return;
+    setRoadTerrain(mapObj, terrain3d);
+  }, [mapObj, frame, terrain3d]);
 
   useEffect(() => {
     let cancel = false;
@@ -197,6 +331,27 @@ export default function RoadConditionMap({
         geometry: { type: 'Point', coordinates: [s.lon, s.lat] },
       })),
   }), [live]);
+  const nearCameras = useMemo(
+    () => camerasNearMeters(cameras, stations),
+    [cameras, stations],
+  );
+  const cameraPoints = useMemo(() => ({
+    type: 'FeatureCollection',
+    features: nearCameras.map(cam => ({
+      type: 'Feature',
+      properties: { id: cam.id },
+      geometry: { type: 'Point', coordinates: [cam.lon, cam.lat] },
+    })),
+  }), [nearCameras]);
+  const windStations = useMemo(() => live.map(s => ({
+    id: s.id,
+    lat: s.lat,
+    lon: s.lon,
+    windSpeed: s.speed,
+    windDir: s.dir,
+    obsTime: s.obsTime,
+    source: 'udot',
+  })), [live]);
   const segments = useMemo(() => traceRoadLines(roadLines(live), highways), [live, highways]);
   const roads = useMemo(() => ({
     type: 'FeatureCollection',
@@ -222,6 +377,7 @@ export default function RoadConditionMap({
   }), [carries]);
 
   return (
+    <div className="relative h-full min-h-0 w-full">
     <MapGL
       ref={mapRef}
       initialViewState={frame ? {
@@ -237,74 +393,93 @@ export default function RoadConditionMap({
       attributionControl={false}
       minZoom={5}
       maxZoom={15}
-      interactiveLayerIds={['road-line', 'road-dots', 'road-arrows']}
-      onMouseMove={(event) => {
+      interactiveLayerIds={['road-cameras', 'road-camera-clusters', 'road-line', 'road-dots', 'road-arrows']}
+      onMouseMove={FINE_POINTER ? (event) => {
         const map = mapRef.current?.getMap?.();
         if (!map) return;
-        const hit = map.queryRenderedFeatures(event.point, { layers: ['road-line', 'road-dots', 'road-arrows'] });
+        const layers = ['road-cameras', 'road-camera-clusters', 'road-line', 'road-dots', 'road-arrows']
+          .filter(id => map.getLayer(id));
+        if (!layers.length) return;
+        const hit = map.queryRenderedFeatures(event.point, { layers });
         map.getCanvas().style.cursor = hit?.length ? 'pointer' : '';
-      }}
+      } : undefined}
       onClick={(event) => {
         const map = mapRef.current?.getMap?.();
         const pad = 8;
         const bbox = event.point
           ? [[event.point.x - pad, event.point.y - pad], [event.point.x + pad, event.point.y + pad]]
           : event.point;
-        const hits = map
-          ? map.queryRenderedFeatures(bbox, { layers: ['road-line', 'road-dots', 'road-arrows'] })
+        const layers = map
+          ? ['road-cameras', 'road-camera-clusters', 'road-line', 'road-dots', 'road-arrows'].filter(id => map.getLayer(id))
+          : [];
+        const hits = map && layers.length
+          ? map.queryRenderedFeatures(bbox, { layers })
           : (event.features || []);
+        const meterHit = hits?.find(hit => hit.layer?.id === 'road-dots' || hit.layer?.id === 'road-arrows');
+        if (meterHit) {
+          setCameraPick(null);
+          setRoadPick(null);
+          const found = live.find(s => s.id === String(meterHit.properties.id));
+          onSelect(found || null);
+          return;
+        }
+        const cameraHit = hits?.find(hit => hit.layer?.id === 'road-cameras');
+        if (cameraHit) {
+          setCameraPick(nearCameras.find(cam => cam.id === String(cameraHit.properties.id)) || null);
+          setRoadPick(null);
+          onSelect(null);
+          return;
+        }
         const lineHit = hits?.find(hit => hit.layer?.id === 'road-line');
         if (lineHit) {
+          setCameraPick(null);
           setRoadPick(segments.find(seg => seg.id === String(lineHit.properties.id)) || null);
           onSelect(null);
           return;
         }
-        setRoadPick(null);
-        const hit = hits?.[0];
-        if (!hit) {
-          onSelect(null);
+        const clusterHit = hits?.find(hit => hit.layer?.id === 'road-camera-clusters');
+        if (clusterHit && map) {
+          const source = map.getSource('road-cameras');
+          const clusterId = clusterHit.properties?.cluster_id;
+          const center = clusterHit.geometry?.coordinates;
+          if (source?.getClusterExpansionZoom && clusterId != null && center) {
+            Promise.resolve(source.getClusterExpansionZoom(Number(clusterId)))
+              .then(zoom => {
+                if (Number.isFinite(zoom)) map.easeTo({ center, zoom, duration: 350 });
+              })
+              .catch(() => {});
+          }
           return;
         }
-        const found = live.find(s => s.id === String(hit.properties.id));
-        onSelect(found || null);
+        setCameraPick(null);
+        setRoadPick(null);
+        onSelect(null);
       }}
       onLoad={() => {
         const map = mapRef.current?.getMap?.();
         if (!map) return;
         setMapObj(map);
         ensureWindArrowImage(map);
-        addTerrain(map);
         map.on('styledata', () => ensureWindArrowImage(map));
-        const place = () => {
-          if (frame) {
-            map.jumpTo({
-              center: [frame.longitude, frame.latitude],
-              zoom: frame.zoom ?? 10,
-              pitch: frame.pitch ?? 48,
-              bearing: frame.bearing ?? 0,
-            });
-          } else {
-            map.fitBounds(UTAH_BOUNDS, { padding: 28, pitch: 38, duration: 0 });
-          }
-        };
-        place();
-        map.once('idle', place);
+        if (frame) {
+          addTerrain(map);
+          map.jumpTo({
+            center: [frame.longitude, frame.latitude],
+            zoom: frame.zoom ?? 10,
+            pitch: frame.pitch ?? 48,
+            bearing: frame.bearing ?? 0,
+          });
+          return;
+        }
+        map.fitBounds(UTAH_BOUNDS, { padding: 24, pitch: 0, duration: 0 });
       }}
     >
       <NavigationControl position="bottom-right" showCompass={false} />
       <WindStreamLayer
         map={mapObj}
-        enabled={!!mapObj}
+        enabled={!!mapObj && windField && (!!frame || flowOn)}
         sampleElevation={sampleElevation}
-        stations={live.map(s => ({
-          id: s.id,
-          lat: s.lat,
-          lon: s.lon,
-          windSpeed: s.speed,
-          windDir: s.dir,
-          obsTime: s.obsTime,
-          source: 'udot',
-        }))}
+        stations={windStations}
       />
       <Source id="road-conditions" type="geojson" data={roads}>
         <Layer
@@ -336,6 +511,38 @@ export default function RoadConditionMap({
             'line-color': '#22d3ee',
             'line-width': 2.5,
             'line-opacity': 0.85,
+          }}
+        />
+      </Source>
+      <Source
+        id="road-cameras"
+        type="geojson"
+        data={cameraPoints}
+        cluster
+        clusterRadius={46}
+        clusterMaxZoom={11}
+      >
+        <Layer
+          id="road-camera-clusters"
+          type="circle"
+          filter={['has', 'point_count']}
+          paint={{
+            'circle-color': '#0284c7',
+            'circle-radius': ['step', ['get', 'point_count'], 11, 8, 14, 24, 18],
+            'circle-opacity': 0.88,
+            'circle-stroke-width': 1,
+            'circle-stroke-color': '#f8fafc',
+          }}
+        />
+        <Layer
+          id="road-cameras"
+          type="circle"
+          filter={['!', ['has', 'point_count']]}
+          paint={{
+            'circle-radius': 5,
+            'circle-color': '#f8fafc',
+            'circle-stroke-width': 2,
+            'circle-stroke-color': '#0284c7',
           }}
         />
       </Source>
@@ -406,9 +613,42 @@ export default function RoadConditionMap({
                 ? 'Wind Data Unavailable'
                 : `${Math.round(selected.speed)} mph${selected.gust == null ? '' : `, gust ${Math.round(selected.gust)}`}${selected.dir == null ? '' : ` from ${Math.round(selected.dir)}°`}`}
             </p>
+            <MeterCameras
+              meter={selected}
+              cameras={cameras}
+              cameraState={cameraState}
+              onOpen={(cam) => {
+                setCameraPick(cam);
+                onSelect(null);
+              }}
+            />
           </div>
         </Popup>
       )}
     </MapGL>
+    {cameraPick && (
+      <div className="absolute inset-x-2 bottom-2 z-30 mx-auto w-[min(96%,760px)] rounded-xl bg-white p-3 text-sm leading-snug text-slate-900 shadow-2xl">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="font-semibold">{cameraPick.name}</p>
+            <p className="text-xs text-slate-600">
+              {cameraPick.miles < 0.1
+                ? `At ${cameraPick.station}`
+                : `${cameraPick.miles} mi from ${cameraPick.station}`}
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Close camera"
+            className="shrink-0 rounded px-2 py-0.5 text-lg leading-none text-slate-500"
+            onClick={() => setCameraPick(null)}
+          >
+            ×
+          </button>
+        </div>
+        <CameraShot camera={cameraPick} />
+      </div>
+    )}
+    </div>
   );
 }

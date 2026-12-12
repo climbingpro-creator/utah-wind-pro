@@ -71,19 +71,24 @@ export function viewZoomToTileZ(zoom) {
 }
 
 /**
- * Finer Terrarium tiles for the view on screen.
- * Returns null when the view is the whole state or the tile set is too wide.
+ * Terrarium tiles for the view on screen.
+ * Zoomed out over the whole state returns null, so the opening map stays the meter field.
+ * A close view uses the fine tiles. A wider ridge view falls back to the z=8 tiles that cover it.
  * A missing pixel stays null. Nothing is filled in.
  */
 export async function loadViewElevation(west, south, east, north, zoom) {
+  if (zoom == null || zoom < 7.2) return null;
   let z = viewZoomToTileZ(zoom);
-  if (z === 8) return null;
-  let tiles = tilesCovering(west, south, east, north, z);
+  let tiles = z === 8 ? [] : tilesCovering(west, south, east, north, z);
   while (tiles.length > 30 && z > 10) {
     z -= 1;
     tiles = tilesCovering(west, south, east, north, z);
   }
-  if (tiles.length === 0 || tiles.length > 30) return null;
+  if (tiles.length === 0 || tiles.length > 30) {
+    z = 8;
+    tiles = tilesCovering(west, south, east, north, 8);
+  }
+  if (tiles.length === 0 || tiles.length > 16) return null;
   await Promise.all(tiles.map(t => loadTile(t.z, t.x, t.y)));
   const loaded = tiles.some(t => {
     const data = tileCache.get(`${t.z}/${t.x}/${t.y}`);
