@@ -9,7 +9,8 @@
  *   2. Group by spot to batch NWS forecast lookups
  *   3. Run findNextRideableWindow per alert
  *   4. Anti-spam: skip if already notified about same window within 6h
- *   5. Dispatch via SMS (Twilio) or web push
+ *   5. Dispatch via SMS (confirmed numbers only) or web push, unless the
+ *      rider paused alerts or is in quiet hours
  *   6. Update last_notified_at + last_window_fingerprint
  */
 
@@ -17,6 +18,7 @@ import { getSupabase } from '../lib/supabase.js';
 import { redisCommand } from '../lib/redis.js';
 import { verifyQStashSignature, triggerNextStage } from '../lib/qstash.js';
 import { sendSessionAlert, formatAlertMessage } from '../lib/sendSessionAlert.js';
+import { confirmedPhone, inQuietHours } from '../lib/smsConsent.js';
 import { LAKE_TO_GRID } from '../lib/nwsForecast.js';
 
 const ANTI_SPAM_HOURS = 6;
@@ -84,13 +86,18 @@ export default async function handler(req, res) {
 
     // 3. Gather user contact info (phone + push subscriptions)
     const [prefsResult, pushResult] = await Promise.all([
-      sb.from('user_preferences').select('user_id, phone').in('user_id', [...proUsers]),
+      sb.from('user_preferences').select('user_id, phone, alerts').in('user_id', [...proUsers]),
       sb.from('push_subscriptions').select('user_id, endpoint, p256dh, auth_key').in('user_id', [...proUsers]),
     ]);
 
+    // Without these we can't tell who paused or is in quiet hours, so send nothing.
+    if (prefsResult.error) throw prefsResult.error;
+
     const phoneByUser = {};
+    const heldUsers = new Set();
     for (const p of prefsResult.data || []) {
-      if (p.phone) phoneByUser[p.user_id] = p.phone;
+      phoneByUser[p.user_id] = confirmedPhone(p);
+      if (p.alerts?.paused === true || inQuietHours(p.alerts)) heldUsers.add(p.user_id);
     }
 
     const pushByUser = {};
@@ -107,6 +114,8 @@ export default async function handler(req, res) {
     let skipped = 0;
 
     for (const alert of proAlerts) {
+      if (heldUsers.has(alert.user_id)) { skipped++; continue; }
+
       const hourly = spotForecasts[alert.spot_id];
       if (!hourly || hourly.length === 0) { skipped++; continue; }
 

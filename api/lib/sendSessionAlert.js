@@ -1,6 +1,6 @@
 /**
  * Unified dispatcher for session-alert notifications.
- * Prefers SMS (Twilio) when a phone number is on file, falls back to web push.
+ * Prefers SMS (Twilio) when a confirmed number is given, falls back to web push.
  *
  * Env (optional — gracefully degrades):
  *   TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
@@ -18,7 +18,7 @@ if (VAPID_PUBLIC && VAPID_PRIVATE) {
 
 /**
  * @param {object} opts
- * @param {string}  [opts.phone]    - E.164 phone number
+ * @param {string}  [opts.phone]    - confirmed E.164 number, from confirmedPhone()
  * @param {object}  [opts.pushSub]  - Web push subscription JSON
  * @param {string}  opts.spotName   - Human-readable spot name
  * @param {string}  opts.message    - Pre-formatted alert body
@@ -26,7 +26,7 @@ if (VAPID_PUBLIC && VAPID_PRIVATE) {
  */
 export async function sendSessionAlert({ phone, pushSub, spotName, message }) {
   if (phone) {
-    const result = await trySms(phone, message);
+    const result = await trySms(phone, `${message} Reply STOP to opt out.`);
     if (result.success) return result;
   }
 
@@ -42,19 +42,26 @@ export async function sendSessionAlert({ phone, pushSub, spotName, message }) {
  * Format the punchy notification message.
  */
 export function formatAlertMessage({ peakSpeed, discipline, spotName, dayLabel, startStr, endStr }) {
-  return `LiftForecast: ${peakSpeed}mph ${discipline} session at ${spotName}! ${dayLabel} ${startStr}–${endStr}. Don't miss it.`;
+  return `LiftForecast: ${peakSpeed}mph ${discipline} session at ${spotName}! ${dayLabel} ${startStr}-${endStr}. Don't miss it.`;
 }
 
 // ── SMS via Twilio REST ──────────────────────────────────────
 
+const TWILIO_OPTED_OUT = 21610;
+
+export function isSmsConfigured() {
+  return !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER);
+}
+
+/** `success` means Twilio accepted the text, not that it was delivered. */
 export async function trySms(phone, body) {
   const sid  = process.env.TWILIO_ACCOUNT_SID;
   const tok  = process.env.TWILIO_AUTH_TOKEN;
   const from = process.env.TWILIO_FROM_NUMBER;
 
-  if (!sid || !tok || !from) {
+  if (!isSmsConfigured()) {
     console.warn('[sendSessionAlert] Twilio not configured — SMS skipped');
-    return { method: 'sms', success: false };
+    return { method: 'sms', success: false, reason: 'twilio-not-configured' };
   }
 
   try {
@@ -74,13 +81,14 @@ export async function trySms(phone, body) {
     if (!resp.ok) {
       const text = await resp.text();
       console.error(`[sendSessionAlert] Twilio ${resp.status}: ${text}`);
-      return { method: 'sms', success: false };
+      const optedOut = text.includes(`"code":${TWILIO_OPTED_OUT}`) || text.includes(`"code": ${TWILIO_OPTED_OUT}`);
+      return { method: 'sms', success: false, reason: optedOut ? 'opted-out' : 'sms-failed' };
     }
 
     return { method: 'sms', success: true };
   } catch (err) {
     console.error('[sendSessionAlert] SMS error:', err.message);
-    return { method: 'sms', success: false };
+    return { method: 'sms', success: false, reason: 'sms-failed' };
   }
 }
 
