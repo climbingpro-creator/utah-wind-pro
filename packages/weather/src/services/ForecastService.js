@@ -204,7 +204,10 @@ function resolveStateFromCoordinates(locationId) {
 }
 
 /**
- * Fetch active weather alerts for a location's state
+ * Fetch active weather alerts for a location's state.
+ *
+ * Throws when the alerts can't be fetched or read. An empty list means NWS
+ * answered and nothing is active, so callers must not treat an error as one.
  */
 export async function getActiveAlerts(locationId) {
   const state = resolveStateFromCoordinates(locationId);
@@ -215,7 +218,8 @@ export async function getActiveAlerts(locationId) {
       timeout: 10000,
     });
     
-    const alerts = response.data.features || [];
+    const alerts = response.data?.features;
+    if (!Array.isArray(alerts)) throw new Error('NWS response has no alert list');
     
     // Filter and process wind-relevant alerts
     const windAlerts = alerts
@@ -246,8 +250,7 @@ export async function getActiveAlerts(locationId) {
     
     return windAlerts;
   } catch (error) {
-    console.error('Error fetching alerts:', error.message);
-    return [];
+    throw new Error(`Weather alerts unavailable: ${error.message}`, { cause: error });
   }
 }
 
@@ -619,13 +622,13 @@ export async function getKiteWindows(locationId = 'utah-lake') {
  */
 export async function getForecastSummary(locationId = 'utah-lake') {
   const [alerts, forecast, kiteWindows] = await Promise.all([
-    getActiveAlerts(locationId),
+    getActiveAlerts(locationId).catch(() => null),
     get7DayForecast(locationId),
     getKiteWindows(locationId),
   ]);
   
   // Find relevant alerts for this location
-  const relevantAlerts = alerts.filter(alert => {
+  const relevantAlerts = (alerts ?? []).filter(alert => {
     const areas = (alert.areas || '').toLowerCase();
     if (locationId.includes('utah-lake')) {
       return areas.includes('utah') || areas.includes('salt lake');
@@ -681,7 +684,8 @@ export async function getForecastSummary(locationId = 'utah-lake') {
   
   return {
     alerts: relevantAlerts,
-    hasActiveAlert: relevantAlerts.length > 0,
+    alertsUnavailable: alerts === null,
+    hasActiveAlert: alerts === null ? null : relevantAlerts.length > 0,
     highestAlertSeverity: relevantAlerts.length > 0 
       ? relevantAlerts.reduce((max, a) => 
           (a.severityInfo?.level || 0) > (max.severityInfo?.level || 0) ? a : max

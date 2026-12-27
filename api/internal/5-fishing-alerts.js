@@ -7,7 +7,7 @@
  * Evaluators (all gate by time-of-day to avoid spam):
  *   - Hatch emergence: predictHatch likelihood > 70% at a favorite location
  *   - Pressure drop: gradient < -1.0 mb → feeding activity alert
- *   - Glass conditions: wind < 4 mph + gust < 6 at a favorite lake
+ *   - Glass conditions: current reading of wind < 4 mph + gust < 6 from a station within 15 miles
  *   - Morning briefing: 6-7 AM MST, score all favorites, push top 3
  *   - Weekend report: Friday 5-6 PM MST, rank all waters for Sat/Sun
  *   - Stocking alert: recently stocked favorite location
@@ -20,6 +20,7 @@ import { getSupabase } from '../lib/supabase.js';
 import { redisCommand } from '../lib/redis.js';
 import { verifyQStashSignature } from '../lib/qstash.js';
 import { getLakeConfig } from '../lib/stations.js';
+import { currentReading, currentReadingFromLive, isGlass } from '../lib/currentReading.js';
 import { splitStations, fetchNwsLatest } from '../lib/nwsAdapter.js';
 import { isUdotStation, fetchUdotLatest } from '../lib/udotAdapter.js';
 import { getNWSForLake } from '../lib/nwsForecast.js';
@@ -400,13 +401,13 @@ export default async function handler(req, res) {
           }
         }
 
-        if (cond.speed < 4 && cond.gust < 6) {
+        if (isGlass(cond.reading)) {
           if (!wasSentRecently(alertIndex, userId, 'glass', locId, COOLDOWNS.glass)) {
             notifications.push({
               type: 'glass',
               locationId: locId,
               title: `Glass Conditions — ${humanName(locId)}`,
-              body: `Flat water right now (${Math.round(cond.speed)} mph). Perfect for sight-fishing and float tubing.`,
+              body: `Flat water right now (${Math.round(cond.reading.speed)} mph). Perfect for sight-fishing and float tubing.`,
               tag: `glass-${locId}`,
             });
           }
@@ -749,6 +750,7 @@ async function fetchConditions(locId, nwsData, mstHour) {
   let speed = 0, gust = 0, dir = 0, temp = null, pressureGradient = null;
   let sky = 'partly', shortForecast = '', waterTemp = null, flowCfs = null;
   let windFieldData = null, windConfidence = null, thermalPhase = null;
+  let reading = null;
 
   // ── Physics wind field from Redis (computed by Stage 2) ──
   try {
@@ -779,6 +781,7 @@ async function fetchConditions(locId, nwsData, mstHour) {
       if (raw) {
         const cached = JSON.parse(raw);
         if (cached?.observations?.[locId]?.length) {
+          reading = currentReading(cached.observations[locId], locId);
           liveSensors = cached.observations[locId].map(s => ({
             id: s.stationId,
             speed: s.windSpeed ?? 0,
@@ -875,6 +878,7 @@ async function fetchConditions(locId, nwsData, mstHour) {
         if (udotIds.length && process.env.UDOT_API_KEY) {
           try { results.push(...await fetchUdotLatest(udotIds, process.env.UDOT_API_KEY)); } catch { /* skip */ }
         }
+        reading ??= currentReadingFromLive(results, locId);
         const primary = results[0];
         if (primary) {
           const obs = primary.OBSERVATIONS || primary;
@@ -888,7 +892,7 @@ async function fetchConditions(locId, nwsData, mstHour) {
   }
 
   return {
-    speed, gust, dir, temp, pressureGradient,
+    reading, speed, gust, dir, temp, pressureGradient,
     sky, shortForecast, pressureTrend,
     waterTemp, flowCfs,
     hourlyForecast, sevenDay,

@@ -1,0 +1,28 @@
+{
+  "about": "Position and name from api.weather.gov/stations/{id} for each lake's own station (config.primary), read 2026-12-27. UID28, TEMPEST_DC and KFGR returned Not Found.",
+  "stations": {
+    "KPVU": [40.2239, -111.7253, "Provo Municipal Airport"],
+    "AMFKM": [40.3401, -111.80104, "American Fork Marina"],
+    "KHCR": [40.47742, -111.43295, "Heber Valley Airport"],
+    "KSLC": [40.77069, -111.96503, "Salt Lake City, Salt Lake City International Airport"],
+    "UR328": [41.44572, -112.05183, "WILLRD"],
+    "UTPVD": [41.2537, -111.8413, "SR-39 at MP 14 Pineview Dam"],
+    "KLGU": [41.78652, -111.85187, "Logan-Cache Airport"],
+    "UTGRC": [41.94665, -111.3986, "US-89 at MP 498 Garden City"],
+    "UTCOP": [40.2418, -111.1771, "US-40 at MP 41 Co-Op Creek"],
+    "RVZU1": [40.11776, -111.28036, "RAYS VALLEY"],
+    "SKY": [39.6362, -111.3286, "Skyline"],
+    "KVEL": [40.44295, -109.51273, "Vernal Airport"],
+    "UTLMP": [39.5944, -111.9161, "I-15 at MP 215 Lampson Canyon"],
+    "KPUC": [39.60886, -110.75548, "Price - Carbon County Regional Airport"],
+    "KCDC": [37.70675, -113.09695, "Cedar City Municipal Airport"],
+    "UTSHR": [37.09933, -113.3779, "SR-7 at MP 19.5 Sand Hollow"],
+    "KSGU": [37.0451, -113.50561, "St George Regional Airport"],
+    "KPGA": [36.92056, -111.44806, "Page, Page Municipal Airport"],
+    "UP218": [41.19939, -110.85628, "MILIS1"],
+    "FPS": [40.45689, -111.90483, "Flight Park South"],
+    "UTALP": [40.44983, -111.91172, "Point of the Mountain (I-15 Alpine)"],
+    "UTPOW": [41.37884, -111.7841, "SR-158 at MP 11.5 Powder Mountain"],
+    "UTMON": [41.4446, -111.5056, "SR-39 at MP 46 Monte Cristo"]
+  }
+}

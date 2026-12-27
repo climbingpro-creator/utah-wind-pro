@@ -14,6 +14,7 @@ import { getLakeConfig } from '../lib/stations.js';
 import { splitStations, fetchNwsLatest } from '../lib/nwsAdapter.js';
 import { isUdotStation, fetchUdotLatest } from '../lib/udotAdapter.js';
 import { fetchMultipleNwsStations } from '../lib/nwsDiscovery.js';
+import { currentReadingFromLive, isGlass } from '../lib/currentReading.js';
 
 const VAPID_PUBLIC  = process.env.VAPID_PUBLIC_KEY;
 const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY;
@@ -178,6 +179,7 @@ async function fetchConditions(lakeId) {
     gust: obs.wind_gust_value_1?.value ?? 0,
     dir: obs.wind_direction_value_1?.value ?? 0,
     temp: obs.air_temp_value_1?.value ?? null,
+    reading: currentReadingFromLive(allResults, lakeId),
   };
 }
 
@@ -196,10 +198,10 @@ function evaluateThresholds(alerts, cond, lakeName) {
   }
 
   // Glass conditions
-  if (alerts.glassNotify && cond.speed < 4 && cond.gust < 6) {
+  if (alerts.glassNotify && isGlass(cond.reading)) {
     notifications.push({
       title: 'Glass Conditions',
-      body: `Flat water at ${lakeName} — ${Math.round(cond.speed)} mph winds. Perfect for paddling.`,
+      body: `Flat water at ${lakeName} — ${Math.round(cond.reading.speed)} mph winds. Perfect for paddling.`,
       tag: 'glass-conditions',
       url: '/',
     });

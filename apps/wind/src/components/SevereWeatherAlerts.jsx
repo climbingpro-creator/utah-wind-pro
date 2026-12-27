@@ -186,10 +186,16 @@ const AlertCard = ({ alert, isExpanded, onToggle }) => {
   );
 };
 
+const formatFetchTime = (date) => (
+  date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString()
+    : date.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+);
+
 const SevereWeatherAlerts = ({ className = '' }) => {
   const [alerts, setAlerts] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [unavailable, setUnavailable] = useState(false);
   const [expandedAlerts, setExpandedAlerts] = useState({});
   const [lastUpdated, setLastUpdated] = useState(null);
   
@@ -204,10 +210,10 @@ const SevereWeatherAlerts = ({ className = '' }) => {
       
       setAlerts(data);
       setLastUpdated(new Date());
-      setError(null);
+      setUnavailable(false);
     } catch (err) {
       console.error('Error fetching alerts:', err);
-      setError('Unable to fetch weather alerts');
+      setUnavailable(true);
     } finally {
       setIsLoading(false);
     }
@@ -295,10 +301,13 @@ const SevereWeatherAlerts = ({ className = '' }) => {
             <div className="animate-spin w-6 h-6 border-2 border-slate-600 border-t-cyan-400 rounded-full mx-auto" />
             <p className="text-xs text-slate-500 mt-2">Checking for alerts...</p>
           </div>
-        ) : error ? (
-          <div className="text-center py-4 text-red-400 text-sm">
-            <AlertCircle className="w-6 h-6 mx-auto mb-2" />
-            {error}
+        ) : unavailable && !hasActiveAlerts ? (
+          <div className="text-center py-4" role="status">
+            <AlertCircle className="w-6 h-6 mx-auto mb-2 text-amber-400" />
+            <p className="text-sm text-amber-400 font-medium">Weather Alerts Unavailable</p>
+            <p className="text-xs text-slate-300 mt-1">
+              We couldn&apos;t get alerts from the National Weather Service. There may be active warnings.
+            </p>
           </div>
         ) : alerts.length === 0 ? (
           <div className="text-center py-4">
@@ -310,6 +319,12 @@ const SevereWeatherAlerts = ({ className = '' }) => {
           </div>
         ) : (
           <div className="space-y-2 max-h-96 overflow-y-auto">
+            {unavailable && (
+              <p className="flex items-start gap-2 text-xs text-amber-400" role="status">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                Alert updates unavailable. These are from {formatFetchTime(lastUpdated)} and may be out of date. There may be new warnings.
+              </p>
+            )}
             {alerts.map(alert => (
               <AlertCard
                 key={alert.id}

@@ -22,6 +22,7 @@ import { isUdotStation, fetchUdotLatest } from '../lib/udotAdapter.js';
 import { fetchMultipleNwsStations } from '../lib/nwsDiscovery.js';
 import { redisCommand } from '../lib/redis.js';
 import { verifyQStashSignature, triggerNextStage } from '../lib/qstash.js';
+import { currentReading, currentReadingFromLive, isGlass } from '../lib/currentReading.js';
 
 const VAPID_PUBLIC  = process.env.VAPID_PUBLIC_KEY;
 const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY;
@@ -180,6 +181,7 @@ function extractConditionsFromCached(stationData, lakeId) {
     gust: primary.windGust ?? 0,
     dir: primary.windDirection ?? 0,
     temp: primary.temperature ?? null,
+    reading: currentReading(stationData, lakeId),
   };
 }
 
@@ -234,6 +236,7 @@ async function fetchConditionsLive(lakeId) {
     gust: obs.wind_gust_value_1?.value ?? 0,
     dir: obs.wind_direction_value_1?.value ?? 0,
     temp: obs.air_temp_value_1?.value ?? null,
+    reading: currentReadingFromLive(allResults, lakeId),
   };
 }
 
@@ -250,10 +253,10 @@ function evaluateThresholds(alerts, cond, lakeName) {
     });
   }
 
-  if (alerts.glassNotify && cond.speed < 4 && cond.gust < 6) {
+  if (alerts.glassNotify && isGlass(cond.reading)) {
     notifications.push({
       title: 'Glass Conditions',
-      body: `Flat water at ${lakeName} — ${Math.round(cond.speed)} mph winds. Perfect for paddling.`,
+      body: `Flat water at ${lakeName} — ${Math.round(cond.reading.speed)} mph winds. Perfect for paddling.`,
       tag: 'glass-conditions',
       url: '/',
     });
