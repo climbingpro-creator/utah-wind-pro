@@ -2,7 +2,7 @@
  * POST /api/emergency-location
  *
  * Called by EmergencyView.mc on the Garmin watch.
- * Body: { lat, lon, ts, type, msg }
+ * Body: { lat, lon, fix, fix_age, ts, type, msg }
  * Requires a paired watch's token (see watch-pair.js) or a website login.
  *
  * Replies 200 with status "armed_and_sent" only when a contact's text was
@@ -10,7 +10,9 @@
  * 911" on anything else, so never return it for a partial or assumed success.
  *
  * type "KITE_EMERGENCY_CANCEL" tells contacts the rider stopped the alert.
- * fix: false means the watch lost GPS and this is its last good position.
+ * fix_age is the whole seconds since the watch got this position from a valid
+ * GPS fix. Without a usable one the text says the position may be old, even when
+ * fix is true. It never stops an alert.
  */
 import { getSupabase } from './lib/supabase.js';
 import { checkRateLimit } from './lib/redis.js';
@@ -44,6 +46,8 @@ function isValidPosition(lat, lon) {
     && !(lat === 0 && lon === 0); // what the watch holds before its first GPS fix
 }
 
+const MAX_FIX_AGE = 86_400;
+const fixTime = (age) => (Number.isInteger(age) && age >= 0 && age <= MAX_FIX_AGE ? new Date(Date.now() - age * 1000) : null);
 const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : null);
 
 export default async function handler(req, res) {
@@ -62,7 +66,7 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'A valid lat and lon are required' });
     }
 
-    const { limited } = await checkRateLimit(`alert:${rider.userId}`, { max: 30, window: '10 m' });
+    const { limited } = await checkRateLimit(`alert:${rider.userId}`, { max: 30, window: '10 m', timeoutMs: 1000 });
     if (limited) return res.status(429).json({ error: 'Too many alerts' });
 
     if (cancelled) {
@@ -84,8 +88,9 @@ export default async function handler(req, res) {
       });
     if (dbErr) console.error('[emergency] DB error:', dbErr.message);
 
-    const answer = (code, status, reason, { accepted = 0, total = 0 } = {}) => res.status(code).json({
+    const answer = (code, status, reason, { accepted = 0, total = 0, unanswered = 0, optedOut = 0 } = {}) => res.status(code).json({
       status, ...(reason && { reason }), stored: !dbErr, contacts_accepted: accepted, contacts_total: total,
+      ...(unanswered && { contacts_unanswered: unanswered }), ...(optedOut && { contacts_opted_out: optedOut }),
     });
     if (!textingConfigured()) return answer(503, 'not_sent', 'texting_not_set_up');
 
@@ -93,11 +98,11 @@ export default async function handler(req, res) {
       rider: await riderNameForText(rider.userId),
       lat: body.lat,
       lon: body.lon,
-      currentFix: body.fix !== false,
+      fixAt: fixTime(body.fix_age),
       isUpdate: body.type === 'KITE_EMERGENCY_UPDATE',
     }));
-    if (counts.total === 0) return answer(409, 'not_sent', 'no_contacts');
-    if (counts.accepted === 0) return answer(502, 'not_sent', 'texts_not_accepted', counts);
+    if (counts.active === 0) return answer(409, 'not_sent', 'no_contacts', counts);
+    if (counts.accepted === 0) return answer(502, 'not_sent', counts.unanswered ? 'texts_unanswered' : 'texts_not_accepted', counts);
     return answer(200, 'armed_and_sent', null, counts);
   } catch (err) {
     console.error('[emergency]', err.message);

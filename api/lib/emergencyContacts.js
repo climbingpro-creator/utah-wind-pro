@@ -1,5 +1,6 @@
 /** Inviting contacts, and the friend's own opt-in. */
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt } from 'node:crypto';
+import { US_CANADA_AREA_CODES } from './areaCodes.js';
 import { getSupabase } from './supabase.js';
 import { codeText, getRiderName, sendText } from './emergencyTexts.js';
 
@@ -7,7 +8,8 @@ export const MAX_CONTACTS = 3;
 export const INVITE_DAYS = 7;
 const CODE_MINUTES = 10;
 const MAX_CODE_TRIES = 5;
-const CODE_TEXTS_PER_DAY = { user_id: 10, phone: 3 };
+const CODES_PER_RIDER = 10; // a day
+const CODES_PER_PHONE = 3; // a day
 
 export const CONSENT_TEXT = 'I agree to get texts from LiftForecast (Arcadia INC) at this number when this rider '
   + 'sends or stops an emergency alert. Texts include their name and location. How many depends on the alert: one at '
@@ -15,6 +17,10 @@ export const CONSENT_TEXT = 'I agree to get texts from LiftForecast (Arcadia INC
   + 'HELP for help. I don\'t have to agree to buy or use anything.';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
+
+/** For limits on a phone number or IP address. Keyed, because both are easy to guess from a plain hash. */
+export const scramble = (value) => createHmac('sha256', process.env.SUPABASE_SERVICE_ROLE_KEY).update(value).digest('hex');
+
 const fail = (status, error) => ({ status, error });
 const check = ({ data, error }) => { if (error) throw new Error(error.message); return data; };
 
@@ -25,10 +31,11 @@ export function cleanName(input) {
   return /^[A-Za-z][A-Za-z .'-]{0,39}$/.test(name) && !/\.[A-Za-z]{2}/.test(name) ? name : null;
 }
 
-/** US and Canada only: the toll-free sender can't reach other countries. */
+/** US and Canada only. A number written with another country code is refused, not read as a US one. */
 export function cleanPhone(input) {
-  const digits = typeof input === 'string' ? input.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '') : '';
-  return /^[2-9]\d{2}[2-9]\d{6}$/.test(digits) ? `+1${digits}` : null;
+  if (typeof input !== 'string' || /^\s*\+\s*[^1\s]/.test(input)) return null;
+  const digits = input.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+  return /^\d{3}[2-9]\d{6}$/.test(digits) && US_CANADA_AREA_CODES.has(digits.slice(0, 3)) ? `+1${digits}` : null;
 }
 
 // ── Rider ──────────────────────────────────────────────────────
@@ -70,7 +77,8 @@ export async function invite(userId) {
   }).select('id').single());
 
   // Counted after inserting, so two requests at once can't both take the last place.
-  const rows = check(await supabase.from('emergency_contacts').select('id').eq('user_id', userId));
+  // Someone who opted out takes no place, so they can be invited back.
+  const rows = check(await supabase.from('emergency_contacts').select('id').eq('user_id', userId).is('opted_out_at', null));
   if (rows.length > MAX_CONTACTS) {
     check(await supabase.from('emergency_contacts').delete().eq('id', id));
     return fail(400, `You can have up to ${MAX_CONTACTS} contacts and invitations. Remove one first.`);
@@ -100,6 +108,29 @@ export async function viewInvite(token) {
   return contact ? { rider_name: await getRiderName(contact.user_id), consent_text: CONSENT_TEXT } : NOT_VALID;
 }
 
+/**
+ * Takes a place for one code text, or returns null when the rider or the number
+ * has had too many. Logged before counting, so requests at the same moment all
+ * count. The number's own count survives the rider's account being deleted.
+ */
+async function reserveCode(userId, phone) {
+  const supabase = getSupabase();
+  const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+  const phoneHash = scramble(`phone|${phone}`);
+  check(await supabase.from('emergency_code_requests').delete().lt('created_at', dayAgo));
+  const request = check(await supabase.from('emergency_code_requests').insert({ phone_hash: phoneHash }).select('id').single());
+  const log = check(await supabase.from('emergency_texts').insert({ user_id: userId, phone, kind: 'code' }).select('id').single());
+
+  const byPhone = check(await supabase.from('emergency_code_requests').select('id').eq('phone_hash', phoneHash));
+  const byRider = check(await supabase.from('emergency_texts').select('id')
+    .eq('kind', 'code').eq('user_id', userId).gt('created_at', dayAgo));
+  if (byPhone.length <= CODES_PER_PHONE && byRider.length <= CODES_PER_RIDER) return log.id;
+
+  check(await supabase.from('emergency_code_requests').delete().eq('id', request.id));
+  check(await supabase.from('emergency_texts').delete().eq('id', log.id));
+  return null;
+}
+
 /** Records the friend's agreement, then texts a code to prove the number is theirs. */
 export async function agree(token, { name, phone, agreed }) {
   const contact = await openInvite(token);
@@ -110,21 +141,10 @@ export async function agree(token, { name, phone, agreed }) {
   if (!cleanedPhone) return fail(400, 'Enter a US or Canadian mobile number.');
   if (agreed !== true) return fail(400, 'Tick the box to agree to texts.');
 
-  const supabase = getSupabase();
-  // Logged before counting, so requests at the same moment all count.
-  const log = check(await supabase.from('emergency_texts')
-    .insert({ user_id: contact.user_id, phone: cleanedPhone, kind: 'code' }).select('id').single());
-  const since = new Date(Date.now() - 86_400_000).toISOString();
-  for (const [column, max] of Object.entries(CODE_TEXTS_PER_DAY)) {
-    const { count, error } = await supabase.from('emergency_texts').select('id', { count: 'exact', head: true })
-      .eq('kind', 'code').eq(column, column === 'phone' ? cleanedPhone : contact.user_id).gt('created_at', since);
-    if (error) throw new Error(error.message);
-    if (count > max) {
-      check(await supabase.from('emergency_texts').delete().eq('id', log.id));
-      return fail(429, 'Too many codes were sent today. Try again tomorrow.');
-    }
-  }
+  const logId = await reserveCode(contact.user_id, cleanedPhone);
+  if (!logId) return fail(429, 'Too many codes were sent today. Try again tomorrow.');
 
+  const supabase = getSupabase();
   const code = String(randomInt(1_000_000)).padStart(6, '0');
   check(await supabase.from('emergency_contacts').update({
     name: cleanedName,
@@ -138,8 +158,9 @@ export async function agree(token, { name, phone, agreed }) {
 
   const result = await sendText(cleanedPhone, codeText({ rider: await getRiderName(contact.user_id), code }));
   await supabase.from('emergency_texts').update({
-    accepted: result.accepted, provider_id: result.id, error_code: result.errorCode && String(result.errorCode),
-  }).eq('id', log.id);
+    accepted: result.unanswered ? null : result.accepted,
+    provider_id: result.id, error_code: result.errorCode && String(result.errorCode),
+  }).eq('id', logId);
   if (Number(result.errorCode) === 21610) {
     return fail(409, 'This number opted out of our texts. Text START to '
       + `${process.env.TWILIO_FROM_NUMBER}, then try again.`);
@@ -160,6 +181,10 @@ export async function confirmCode(token, input) {
   const spent = check(await supabase.from('emergency_contacts').update({ code_tries: contact.code_tries + 1 })
     .eq('id', contact.id).eq('code_tries', contact.code_tries).eq('code_hash', contact.code_hash).select('id'));
   if (!spent.length || hash(`${contact.id}:${code}`) !== contact.code_hash) return fail(400, "That code isn't right.");
+
+  // The code proves they want back in, so an earlier opt-out no longer stands.
+  check(await supabase.from('emergency_contacts').delete()
+    .eq('user_id', contact.user_id).eq('phone', contact.phone).not('opted_out_at', 'is', null));
 
   // code_hash again: the number must not have changed since the code was checked.
   const { data, error } = await supabase.from('emergency_contacts').update({

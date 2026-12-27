@@ -75,7 +75,7 @@ export function asClient(role, table, { sub, method = 'GET', body } = {}) {
 
 export function reset() {
   Object.assign(net, { unexpected: [], databaseDown: false, brokenTable: null, extra: null });
-  sql(`TRUNCATE auth.users CASCADE; TRUNCATE emergency_alerts;
+  sql(`TRUNCATE auth.users CASCADE; TRUNCATE emergency_alerts, emergency_code_requests;
     INSERT INTO auth.users (id) VALUES ('${RIDERS.ann}'), ('${RIDERS.bob}');`);
 }
 
@@ -117,7 +117,10 @@ export const contactsApi = (action, fields = {}, rider) => call('emergency-conta
   auth: rider && `login-${rider}`, body: { action, ...fields },
 });
 
-/** Stands in for Twilio. failWith(phone, code, httpStatus) makes a number fail; code undefined fixes it. */
+/**
+ * Stands in for Twilio. failWith(phone, code, httpStatus) makes a number fail; code undefined fixes it.
+ * Code 'network' never connects. Code 'no answer' takes the text, then times out.
+ */
 export function fakeTwilio() {
   Object.assign(process.env, { TWILIO_ACCOUNT_SID: 'ACtest', TWILIO_AUTH_TOKEN: 'test', TWILIO_FROM_NUMBER: '+18005550100' });
   const failures = new Map();
@@ -126,13 +129,14 @@ export function fakeTwilio() {
     if (url.href !== 'https://api.twilio.com/2010-04-01/Accounts/ACtest/Messages.json') return null;
     const form = new URLSearchParams(await request.text());
     const failure = failures.get(form.get('To'));
-    if (failure?.code === 'network') throw new TypeError('fetch failed');
-    if (failure) {
+    if (failure?.code === 'network') throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+    if (failure && failure.code !== 'no answer') {
       return reply(failure.http < 300
         ? { sid: 'SMfailed', status: 'failed', error_code: failure.code }
         : { code: failure.code, status: failure.http }, failure.http);
     }
     texts.push({ to: form.get('To'), from: form.get('From'), body: form.get('Body') });
+    if (failure) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
     return reply({ sid: `SM${texts.length}`, status: 'queued', error_code: null }, 201);
   };
   return {

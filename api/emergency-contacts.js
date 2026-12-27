@@ -11,7 +11,7 @@ import { verifyAuth } from './lib/supabase.js';
 import { checkRateLimit } from './lib/redis.js';
 import { textingConfigured } from './lib/emergencyTexts.js';
 import {
-  agree, confirmCode, invite, listContacts, removeContact, saveRiderName, viewInvite,
+  agree, confirmCode, invite, listContacts, removeContact, saveRiderName, scramble, viewInvite,
 } from './lib/emergencyContacts.js';
 
 const NO_TEXTING = { status: 503, error: "Text messages aren't set up yet, so contacts can't join." };
@@ -42,7 +42,7 @@ export default async function handler(req, res) {
 
     if (Object.hasOwn(FRIEND, body.action)) {
       const ip = (req.headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
-      const { limited } = await checkRateLimit(`contact-join:${ip}`, { max: 30, window: '10 m' });
+      const { limited } = await checkRateLimit(`contact-join:${scramble(`ip|${ip}`)}`, { max: 30, window: '10 m' });
       result = limited ? { status: 429, error: 'Too many tries. Wait 10 minutes.' } : await FRIEND[body.action](body);
     } else if (Object.hasOwn(RIDER, body.action)) {
       const auth = await verifyAuth(req);

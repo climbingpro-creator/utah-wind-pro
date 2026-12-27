@@ -6,7 +6,7 @@ const STATE_LABEL = {
   ready: 'Agreed to texts',
   invited: 'Invited, waiting for them to agree',
   expired: 'Invitation expired',
-  opted_out: 'Opted out. Remove them and invite them again if they want back in.',
+  opted_out: "Opted out, so your alerts don't reach them. Invite them again if they want back in.",
 };
 const inputClass = 'w-full px-3 py-2.5 rounded-lg text-sm border outline-none bg-[var(--bg-card)] border-[var(--border-color)] text-[var(--text-primary)] focus:border-sky-500';
 const buttonClass = 'px-3 py-2.5 rounded-lg text-sm font-bold bg-sky-500 text-white hover:bg-sky-600 disabled:opacity-50 disabled:cursor-not-allowed';
@@ -84,6 +84,7 @@ export default function EmergencyContacts({ token }) {
   });
 
   const contacts = data?.contacts || [];
+  const joined = contacts.filter((c) => c.state !== 'opted_out').length;
   const ready = contacts.filter((c) => c.state === 'ready').length;
 
   return (
@@ -103,7 +104,7 @@ export default function EmergencyContacts({ token }) {
             <p className="text-xs font-semibold text-red-500">Text messages aren&apos;t set up yet. Alerts won&apos;t reach anyone. Call 911 in an emergency.</p>
           )}
           {data.texting_ready && ready === 0 && (
-            <p className="text-xs font-semibold text-red-500">Nobody has agreed yet, so your watch can&apos;t send alerts.</p>
+            <p className="text-xs font-semibold text-red-500">None of your contacts can get your alerts yet, so your watch can&apos;t send alerts.</p>
           )}
 
           <div>
@@ -121,7 +122,7 @@ export default function EmergencyContacts({ token }) {
               <button onClick={share} className={`${buttonClass} w-full flex items-center justify-center gap-2`}><Share2 className="w-4 h-4" />Share link</button>
               <button onClick={() => setLink(null)} className="w-full py-1 text-xs text-[var(--text-tertiary)]">Done</button>
             </div>
-          ) : contacts.length < 3 && (
+          ) : joined < 3 && (
             <button onClick={createInvite} disabled={busy || !data.rider_name || !data.texting_ready} className={`${buttonClass} w-full`}>Invite a contact</button>
           )}
 

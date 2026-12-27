@@ -4,9 +4,10 @@
  *   { action: "start", device: "<full device ID>" }
  *       → { token, code, expires_in }  The token works only after pairing.
  *   { action: "status" }  with  Authorization: Bearer <token>
- *       → { state: "waiting" | "paired" | "unknown", contacts, reason }
+ *       → { state: "waiting" | "paired" | "unknown", contacts, reason, opted_out }
  *       reason says why an alert can't reach anyone: "no_contacts" or
- *       "texting_not_set_up". Null when it can.
+ *       "texting_not_set_up". Null when it can. opted_out counts contacts who
+ *       opted out of texts, and is left out when there are none.
  *
  * The rider finishes pairing by entering the code on the website, which calls
  * /api/garmin-link.
@@ -46,9 +47,9 @@ export default async function handler(req, res) {
         return res.status(503).json({ error: 'Could not check this watch' });
       }
       if (watch.state !== 'paired') return res.status(200).json({ state: watch.state });
-      const contacts = await countContacts(watch.userId);
+      const { active: contacts, optedOut } = await countContacts(watch.userId);
       const reason = !textingConfigured() ? 'texting_not_set_up' : contacts === 0 ? 'no_contacts' : null;
-      return res.status(200).json({ state: 'paired', contacts, reason });
+      return res.status(200).json({ state: 'paired', contacts, reason, ...(optedOut && { opted_out: optedOut }) });
     }
 
     return res.status(400).json({ error: 'action must be start or status' });

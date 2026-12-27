@@ -8,6 +8,7 @@
 
 BEGIN;
 
+DROP TABLE IF EXISTS emergency_code_requests;
 DROP TABLE IF EXISTS emergency_texts;
 DROP TABLE IF EXISTS emergency_contacts;
 DROP TABLE IF EXISTS emergency_profiles;

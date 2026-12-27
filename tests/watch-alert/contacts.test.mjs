@@ -39,6 +39,8 @@ test('without agreement, a real name or a US/Canada number, nothing is texted', 
   const token = await invited();
   for (const change of [
     { agreed: false }, { agreed: undefined }, { agreed: 'true' }, { phone: '+44 20 7946 0958' }, { phone: '555' },
+    { phone: '876 555 0123' }, { phone: '+1 809 555 0123' }, { phone: '1-242-555-0123' }, { phone: '787 555 0123' },
+    { phone: '900 555 0123' }, { phone: '800 555 0123' }, { phone: '500 555 0123' }, { phone: '+47 901 23 456 78' },
     { name: '' }, { name: 'Win at evil.com' }, { name: 'http://x' }, { name: 'Call 8015550000' },
   ]) {
     assert.equal((await api('agree', { token, ...FRIEND, ...change })).code, 400, JSON.stringify(change));
@@ -92,6 +94,26 @@ test('one number gets at most 3 codes a day, from any riders, even at the same m
   assert.ok(twilio.texts.length <= 3, `${twilio.texts.length} texts`);
 });
 
+test('a Canadian number can join', async () => {
+  const token = await invited();
+  assert.equal((await api('agree', { token, ...FRIEND, phone: '+1 (416) 555-0123' })).code, 200);
+  assert.equal(twilio.texts[0].to, '+14165550123');
+});
+
+test("deleting the rider's account does not reset a number's daily count", async () => {
+  const token = await invited('ann');
+  for (let i = 0; i < 3; i++) assert.equal((await api('agree', { token, ...FRIEND })).code, 200);
+  sql(`DELETE FROM auth.users WHERE id = '${RIDERS.ann}'`);
+  const next = await invited('bob');
+  assert.equal((await api('agree', { token: next, ...FRIEND })).code, 429);
+  assert.equal(twilio.texts.length, 3);
+  assert.ok(!sql('SELECT phone_hash FROM emergency_code_requests').some((hash) => hash.includes('8015550123')));
+
+  sql("UPDATE emergency_code_requests SET created_at = created_at - interval '25 hours'");
+  assert.equal((await api('agree', { token: next, ...FRIEND })).code, 200, 'the count lasts a day');
+  assert.equal(sql('SELECT count(*) FROM emergency_code_requests')[0], '1', 'and old entries are deleted');
+});
+
 test('one rider can cause at most 10 codes a day', async () => {
   const token = await invited();
   for (let i = 0; i < 14; i++) await api('agree', { token, ...FRIEND, phone: `80155501${10 + i}` });
@@ -114,6 +136,19 @@ test('the same number cannot be added twice for one rider', async () => {
   assert.equal((await api('confirm', { token, code: codeIn(twilio.texts.at(-1)) })).code, 409);
 });
 
+test('someone who sent STOP then START can rejoin without the rider removing them', async () => {
+  for (const phone of [FRIEND.phone, '+18015550102', '+18015550103']) await addContact(twilio, 'ann', phone);
+  sql("UPDATE emergency_contacts SET opted_out_at = now() WHERE phone = '+18015550123'");
+  const res = await api('invite', {}, 'ann');
+  assert.equal(res.code, 200, 'an opted-out contact takes no place');
+  const { token } = res.body;
+  assert.equal((await api('agree', { token, ...FRIEND })).code, 200);
+  assert.equal((await states()).filter((s) => s === 'opted_out').length, 1, 'still opted out until the code is entered');
+  assert.equal((await api('confirm', { token, code: codeIn(twilio.texts.at(-1)) })).code, 200);
+  assert.deepEqual(await states(), ['ready', 'ready', 'ready']);
+  assert.equal((await api('invite', {}, 'ann')).code, 400, 'and takes a place again');
+});
+
 test("riders can't see or remove each other's contacts, and need to sign in", async () => {
   await addContact(twilio, 'ann');
   const { id } = (await api('list', {}, 'ann')).body.contacts[0];
@@ -126,7 +161,7 @@ test("riders can't see or remove each other's contacts, and need to sign in", as
 
 test("the public key and other riders' logins can't read or write the tables", async () => {
   await addContact(twilio, 'ann');
-  for (const table of ['emergency_contacts', 'emergency_profiles', 'emergency_texts']) {
+  for (const table of ['emergency_contacts', 'emergency_profiles', 'emergency_texts', 'emergency_code_requests']) {
     for (const [role, sub] of [['anon'], ['authenticated', RIDERS.bob], ['authenticated', RIDERS.ann]]) {
       assert.ok((await asClient(role, table, { sub })).status >= 400, `${role} read ${table}`);
       assert.ok((await asClient(role, table, { sub, method: 'POST', body: { user_id: RIDERS.ann } })).status >= 400);
@@ -158,5 +193,27 @@ test("deleting an account deletes its contacts, texts and alert locations", asyn
   sql(`DELETE FROM auth.users WHERE id = '${RIDERS.ann}'`);
   for (const table of ['emergency_contacts', 'emergency_profiles', 'emergency_texts', 'emergency_alerts']) {
     assert.equal(sql(`SELECT count(*) FROM ${table}`)[0], '0', table);
+  }
+});
+
+// Last, because the limiter keeps its Redis connection for the rest of this file.
+test("the friend's IP address never reaches Redis as it is", async () => {
+  Object.assign(process.env, { UPSTASH_REDIS_REST_URL: 'https://redis.test', UPSTASH_REDIS_REST_TOKEN: 'fake' });
+  const sent = [];
+  net.extra = async (url, request) => {
+    if (url.hostname !== 'redis.test') return null;
+    sent.push(await request.text());
+    return new Response('down', { status: 500 });
+  };
+  try {
+    const res = await call('emergency-contacts', {
+      headers: { 'x-forwarded-for': '203.0.113.77, 10.0.0.1' }, body: { action: 'view', token: 'x' },
+    });
+    assert.equal(res.code, 404);
+    assert.ok(sent.some((body) => body.includes('contact-join:')), 'the limit was checked');
+    assert.ok(!sent.some((body) => body.includes('203.0.113')), sent[0]);
+  } finally {
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
   }
 });

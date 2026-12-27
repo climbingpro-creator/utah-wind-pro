@@ -32,6 +32,9 @@
     },
     "api/favorite-locations.js": {
       "maxDuration": 10
+    },
+    "api/emergency-location.js": {
+      "maxDuration": 30
     }
   },
   "crons": [
