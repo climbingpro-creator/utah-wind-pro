@@ -29,6 +29,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Test watch emergency screen
+        run: node --test garmin/UtahWindField/tests/emergency_screen.test.mjs
+
       - name: Build
         run: npm run build
         env:
