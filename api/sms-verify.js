@@ -13,37 +13,21 @@
  * keeps working. Stores verification state in user_preferences.alerts JSONB to avoid
  * schema changes; see lib/smsConsent.js.
  */
-import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 import { verifyAuth, getSupabase } from './lib/supabase.js';
+import { countTry } from './lib/codeTries.js';
 import { isSmsConfigured, trySms } from './lib/sendSessionAlert.js';
 import {
-  DEFAULT_ALERTS, confirmedPhone, readPreferences, toUsPhone, withoutConsent,
+  CODE_LIFE_MS, DEFAULT_ALERTS, confirmation, confirmedPhone, isLive, readPreferences,
+  sameSignature, sign, toUsPhone, updatePreferences, withPending, withoutConsent,
 } from './lib/smsConsent.js';
 
-const CODE_LIFE_MS = 10 * 60 * 1000;
 const MAX_TRIES = 5;
 
-// Riders can read their own row directly, so the code itself is never stored.
-function hashCode(userId, phone, code) {
-  return createHmac('sha256', process.env.SUPABASE_SERVICE_ROLE_KEY)
-    .update(`${userId}|${phone}|${code}`)
-    .digest('hex');
-}
-
-function isLive(pending) {
-  return !!pending && Date.now() - new Date(pending.sent_at).getTime() < CODE_LIFE_MS;
-}
-
-function withPending(alerts, pending) {
-  const { sms_pending: _old, sms_code: _code, sms_code_sent_at: _sentAt, ...rest } = alerts;
-  return pending ? { ...rest, sms_pending: pending } : rest;
-}
-
-async function save(supabase, userId, fields) {
-  const { error } = await supabase
-    .from('user_preferences')
-    .upsert({ user_id: userId, ...fields, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
-  if (error) throw new Error(error.message);
+// Riders can read their own row directly, so the code itself is never stored. They can
+// write to it too, so changing the number, the time or the consent breaks the match.
+function hashCode(userId, { phone, sent_at: sentAt, consent }, code) {
+  return sign('sms-code', userId, phone, sentAt, consent, code);
 }
 
 export default async function handler(req, res) {
@@ -73,26 +57,28 @@ export default async function handler(req, res) {
       }
 
       const code = String(randomInt(100000, 1000000));
-      const before = (await readPreferences(supabase, userId))?.alerts || DEFAULT_ALERTS;
-      const pending = {
-        phone,
-        hash: hashCode(userId, phone, code),
-        sent_at: new Date().toISOString(),
-        attempts: 0,
-        consent: body.consent,
-        accepted: false,
-      };
-      await save(supabase, userId, { alerts: withPending(before, pending) });
+      const pending = { phone, sent_at: new Date().toISOString(), consent: body.consent, accepted: false };
+      pending.hash = hashCode(userId, pending, code);
+      const isStillWaiting = (row) => row?.alerts?.sms_pending?.hash === pending.hash;
+
+      let earlier;
+      await updatePreferences(supabase, userId, (row) => {
+        const alerts = row?.alerts || DEFAULT_ALERTS;
+        earlier = isLive(alerts.sms_pending) ? alerts.sms_pending : null;
+        pending.paused = alerts.paused === true;
+        return { alerts: withPending(alerts, pending) };
+      });
 
       const smsResult = await trySms(
         phone,
         `LiftForecast verification code: ${code}\n\nReply STOP to opt out. Msg & data rates may apply.`
       );
 
-      // A failed resend leaves an earlier code, which did go out, usable.
-      await save(supabase, userId, {
-        alerts: smsResult.success ? withPending(before, { ...pending, accepted: true }) : before,
-      });
+      // Sending takes seconds. If the number was removed or another code requested
+      // meanwhile, that wins. A failed resend leaves an earlier code, which did go out, usable.
+      await updatePreferences(supabase, userId, (row) => (isStillWaiting(row)
+        ? { alerts: withPending(row.alerts, smsResult.success ? { ...pending, accepted: true } : earlier) }
+        : null));
 
       return res.status(200).json({
         sent: smsResult.success,
@@ -104,42 +90,33 @@ export default async function handler(req, res) {
       const code = String(body?.code || '').trim();
       if (!/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Enter 6-digit code' });
 
-      const row = await readPreferences(supabase, userId);
-      const pending = row?.alerts?.sms_pending;
+      const pending = (await readPreferences(supabase, userId))?.alerts?.sms_pending;
+      const isStillWaiting = (row) => !!pending && row?.alerts?.sms_pending?.hash === pending.hash;
       if (!isLive(pending)) return res.status(400).json({ error: 'Code expired — request a new one' });
-      if (pending.attempts >= MAX_TRIES) {
+
+      // Count the try before checking it, so guesses at the same moment can't share one.
+      const tries = await countTry(pending.hash, CODE_LIFE_MS);
+      if (tries === null) {
+        return res.status(503).json({ reason: 'tries-unavailable', error: "We can't check codes right now. Try again in a few minutes." });
+      }
+      if (tries > MAX_TRIES) return res.status(400).json({ error: 'Too many tries — request a new code' });
+
+      if (!sameSignature(pending.hash, hashCode(userId, pending, code))) {
+        if (tries < MAX_TRIES) return res.status(400).json({ error: 'Incorrect code' });
+        await updatePreferences(supabase, userId, (row) => (isStillWaiting(row) ? { alerts: withPending(row.alerts) } : null));
         return res.status(400).json({ error: 'Too many tries — request a new code' });
       }
 
-      // Count the try before checking it, and only if nobody else counted one
-      // first, so parallel guesses can't share a try.
-      const { data: counted, error: countError } = await supabase
-        .from('user_preferences')
-        .update({ alerts: withPending(row.alerts, { ...pending, attempts: pending.attempts + 1 }) })
-        .eq('user_id', userId)
-        .eq('alerts->sms_pending->>hash', pending.hash)
-        .eq('alerts->sms_pending->>attempts', String(pending.attempts))
-        .select('user_id');
-      if (countError) throw new Error(countError.message);
-      if (!counted?.length) return res.status(409).json({ error: 'Please try that code again' });
-
-      const given = Buffer.from(hashCode(userId, pending.phone, code));
-      if (!timingSafeEqual(given, Buffer.from(pending.hash))) {
-        return res.status(400).json({ error: 'Incorrect code' });
-      }
-
-      await save(supabase, userId, {
+      // Confirming turns alerts on, but not if they were paused after the code was requested.
+      const saved = await updatePreferences(supabase, userId, (row) => (isStillWaiting(row) ? {
         phone: pending.phone,
         alerts: {
           ...withPending(row.alerts),
-          paused: false,
-          sms_verified: true,
-          sms_verified_at: new Date().toISOString(),
-          sms_verified_phone: pending.phone,
-          sms_consent_at: pending.sent_at,
-          sms_consent_version: pending.consent,
+          paused: row.alerts.paused === true && !pending.paused,
+          ...confirmation(userId, pending),
         },
-      });
+      } : null));
+      if (!saved) return res.status(400).json({ error: 'Code expired — request a new one' });
 
       await trySms(
         pending.phone,
@@ -150,8 +127,9 @@ export default async function handler(req, res) {
     }
 
     if (action === 'remove') {
-      const row = await readPreferences(supabase, userId);
-      if (row) await save(supabase, userId, { phone: null, alerts: withoutConsent(row.alerts) });
+      await updatePreferences(supabase, userId, (row) => (
+        row ? { phone: null, alerts: withoutConsent(row.alerts) } : null
+      ));
       return res.status(200).json({ removed: true });
     }
 
@@ -159,7 +137,7 @@ export default async function handler(req, res) {
       const row = await readPreferences(supabase, userId);
       const alerts = row?.alerts || {};
       const pending = alerts.sms_pending;
-      const codePending = isLive(pending) && pending.accepted === true && pending.attempts < MAX_TRIES;
+      const codePending = isLive(pending) && pending.accepted === true;
 
       return res.status(200).json({
         phone: row?.phone || null,

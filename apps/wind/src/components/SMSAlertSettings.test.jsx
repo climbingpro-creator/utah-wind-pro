@@ -59,11 +59,12 @@ const open = async () => {
 const text = () => container.textContent.replace(/\s+/g, ' ');
 const button = (name) => [...container.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || b.textContent).includes(name));
 const click = async (el) => { await act(async () => el.click()); await settle(); };
-const enterPhone = () => act(async () => {
-  const input = container.querySelector('input[type=tel]');
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '8015550100');
+const type = (selector, value) => act(async () => {
+  const input = container.querySelector(selector);
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 });
+const enterPhone = () => type('input[type=tel]', '8015550100');
 const tickConsent = async () => {
   const box = container.querySelector('input[type=checkbox]');
   if (box) await click(box);
@@ -104,6 +105,19 @@ describe('sign-up form', () => {
     await tickConsent();
     await click(button('Verify & Enable Alerts'));
     expect(text()).toContain('We sent a 6-digit code to (801) 555-0100');
+  });
+
+  it.each([
+    ['codes cannot be checked', [503, { reason: 'tries-unavailable', error: "We can't check codes right now. Try again in a few minutes." }], "We can't check codes right now. Try again in a few minutes."],
+    ['the server failed', [500, { error: 'db down' }], "couldn't reach the server"],
+  ])('explains a code that was not accepted when %s', async (_name, reply, message) => {
+    replies.status = [200, { ...fresh, codePending: true, pendingPhone: PHONE }];
+    replies.verify = reply;
+    await open();
+    await type('input[inputmode=numeric]', '123456');
+    await click(button('Confirm Code'));
+    expect(text()).toContain(message);
+    expect(text()).not.toContain('db down');
   });
 
   it.each([

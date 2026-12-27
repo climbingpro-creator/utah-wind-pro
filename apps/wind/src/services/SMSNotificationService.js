@@ -96,7 +96,7 @@ export async function callSmsVerify(body) {
       body: JSON.stringify(body),
     });
     const reply = await resp.json();
-    if (resp.status >= 500) return { error: "We couldn't reach the server. Try again." };
+    if (resp.status >= 500 && !reply.reason) return { error: "We couldn't reach the server. Try again." };
     return reply;
   } catch (err) {
     console.warn('[SMS] sms-verify failed:', err.message);
