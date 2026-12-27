@@ -108,7 +108,7 @@ function stationObjFromSynopticFormat(s) {
     windGust: o.wind_gust_value_1?.value ?? null,
     temperature: o.air_temp_value_1?.value ?? null,
     pressure: normalizeToMb(rawP),
-    observedAt: o.wind_speed_value_1?.date_time || o.date_time || new Date().toISOString(),
+    observedAt: o.wind_speed_value_1?.date_time || o.date_time || null, // null: age unknown, so never proof of calm
     source: s._source || 'synoptic',
   };
 }
@@ -339,7 +339,7 @@ async function fetchWuPwsLatest() {
           temperature: imp.temp ?? null,
           humidity: obs.humidity ?? null,
           pressure: null,
-          observedAt: obs.obsTimeUtc || new Date().toISOString(),
+          observedAt: obs.obsTimeUtc || null,
           source: 'wu-pws',
         };
       })
@@ -404,7 +404,7 @@ async function fetchTempestStations() {
         humidity: obs.relative_humidity ?? null,
         pressure: pressureMb,
         solarRadiation: obs.solar_radiation ?? null,
-        observedAt: obs.timestamp ? new Date(obs.timestamp * 1000).toISOString() : new Date().toISOString(),
+        observedAt: obs.timestamp ? new Date(obs.timestamp * 1000).toISOString() : null,
         source: 'tempest',
       });
     } catch (e) {

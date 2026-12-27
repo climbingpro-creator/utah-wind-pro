@@ -2,8 +2,8 @@
  * What counts as a current reading, for messages that send people onto the water.
  *
  * "Flat water right now" is only true if the lake's own station measured it
- * recently. A missing reading, another lake's station, a forecast or a model
- * value is not evidence of calm.
+ * recently. A missing reading, another lake's station, an estimate from a
+ * neighboring station, a forecast or a model value is not evidence of calm.
  */
 
 // Airport stations usually report hourly, so a shorter limit would drop good
@@ -29,7 +29,7 @@ export function currentReading(stations, stationId, now = Date.now()) {
   if (!stationId) return null;
   const s = stations?.find(r => r.stationId === stationId);
   if (!s || !Number.isFinite(s.windSpeed) || s.windSpeed < 0) return null;
-  if (!MEASURED_SOURCES.has(s._originalSource ?? s.source)) return null;
+  if (!MEASURED_SOURCES.has(s.source)) return null;
 
   const age = now - new Date(s.observedAt ?? NaN).getTime();
   if (!(age <= MAX_READING_AGE_MS && age >= -MAX_CLOCK_SKEW_MS)) return null;

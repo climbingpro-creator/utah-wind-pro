@@ -186,6 +186,12 @@ const AlertCard = ({ alert, isExpanded, onToggle }) => {
   );
 };
 
+const formatFetchTime = (date) => (
+  date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString()
+    : date.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+);
+
 const SevereWeatherAlerts = ({ className = '' }) => {
   const [alerts, setAlerts] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -316,7 +322,7 @@ const SevereWeatherAlerts = ({ className = '' }) => {
             {unavailable && (
               <p className="flex items-start gap-2 text-xs text-amber-400" role="status">
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                Alert updates unavailable. These are from {lastUpdated.toLocaleTimeString()} and may be out of date. There may be new warnings.
+                Alert updates unavailable. These are from {formatFetchTime(lastUpdated)} and may be out of date. There may be new warnings.
               </p>
             )}
             {alerts.map(alert => (

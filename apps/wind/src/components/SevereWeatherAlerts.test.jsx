@@ -87,6 +87,17 @@ describe('weather alert panel', () => {
     expect(after).not.toContain('No Active Alerts');
   });
 
+  it('adds the date to the note once the warning is from an earlier day', async () => {
+    const fetched = new Date(2026, 11, 26, 23, 55);
+    vi.setSystemTime(fetched);
+    await open(answer({ features: [warning] }));
+
+    const after = await refresh(fail('Network Error', 'ERR_NETWORK'));
+    expect(new Date().getDate()).toBe(27);
+    expect(after).toContain('High Wind Warning');
+    expect(after).toMatch(/These are from Sat, Dec 26,? (at )?11:55\sPM and may be out of date/);
+  });
+
   it('stops saying clear when a refresh fails, and recovers on the next answer', async () => {
     await open(answer({ features: [] }));
     const failed = await refresh(fail('Network Error', 'ERR_NETWORK'));

@@ -102,14 +102,17 @@ describe('reading age', () => {
     ['61 minutes old', seconds(61)],
     ['six days old', seconds(6 * 24 * 60)],
     ['dated tomorrow', seconds(-24 * 60)],
-    ['with no time', null],
-    ['with an unreadable time', 'yesterday'],
   ])('gives no reading and logs it: %s', async (_case, time) => {
     expect(await orem(time)).toEqual([]);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('UTORM'));
   });
   it('keeps a reading 60 minutes old', async () => {
     expect(await orem(seconds(60))).toHaveLength(1);
+  });
+  it.each([null, undefined, 0, '', 'yesterday'])('does not invent a time when UDOT sends %j', async (time) => {
+    const [station] = await orem(time);
+    const times = Object.values(station.OBSERVATIONS).map((o) => (o && typeof o === 'object' ? o.date_time : o));
+    expect(new Set(times)).toEqual(new Set([null]));
   });
 });
 

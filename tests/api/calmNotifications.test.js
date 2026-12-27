@@ -31,6 +31,7 @@ vi.mock('../../api/lib/supabase.js', () => {
 
 const { default: dispatchAlerts } = await import('../../api/internal/3-dispatch-alerts.js');
 const { default: pushCheck } = await import('../../api/cron/push-check.js');
+const { default: ingest } = await import('../../api/cron/1-ingest.js');
 const { default: fishingAlerts } = await import('../../api/internal/5-fishing-alerts.js');
 const { fetchUdotLatest } = await import('../../api/lib/udotAdapter.js');
 const { getLakeConfig } = await import('../../api/lib/stations.js');
@@ -52,6 +53,7 @@ const forecast = (speed) => ({
 let redis;
 let liveStations;
 let udotFeed;
+let otherSources;
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'], now: NOW });
@@ -62,10 +64,13 @@ beforeEach(() => {
   redis = {};
   liveStations = {};
   udotFeed = null;
+  otherSources = () => null;
   vi.stubGlobal('fetch', async (url, init = {}) => {
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
     if (String(url).startsWith('http://redis.test')) {
-      const [command, key] = JSON.parse(init.body);
+      const [command, key, value] = JSON.parse(init.body);
+      if (command === 'SET') redis[key] = value;
+      if (command === 'LPUSH') redis[key] = [value, ...(redis[key] ?? [])];
       return json({ result: command === 'LRANGE' ? redis[key] ?? [] : redis[key] ?? null });
     }
     if (udotFeed && String(url).includes('udottraffic.utah.gov')) return json(udotFeed);
@@ -75,12 +80,15 @@ beforeEach(() => {
       const kmh = (mph) => ({ value: mph == null ? null : mph / 0.621371 });
       return json({ properties: { timestamp: observedAt, windSpeed: kmh(windSpeed), windGust: kmh(windGust), windDirection: { value: 180 }, temperature: { value: 7 } } });
     }
+    const other = otherSources(String(url));
+    if (other) return json(other);
     throw new Error('offline');
   });
 });
 
 afterEach(() => {
   delete process.env.UDOT_API_KEY;
+  delete process.env.SYNOPTIC_TOKEN;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -111,6 +119,8 @@ const notCurrent = [
   ['reading 61 minutes old', [reading({ observedAt: minutesAgo(61) })]],
   ['reading with no time', [reading({ observedAt: null })]],
   ['reading dated in the future', [reading({ observedAt: minutesAgo(-120) })]],
+  ['negative wind speed', [reading({ windSpeed: -1 })]],
+  ['value estimated from a neighboring station', [reading({ source: 'translated', _originalSource: 'wu-pws' })]],
   ['weather-model value stored under the station ID', [reading({ source: 'open-meteo' })]],
   ["lake's own station missing, another one calm", [reading({ stationId: OTHER })]],
 ];
@@ -119,7 +129,6 @@ const calmNow = [
   ['1 mph with a 3 mph gust', [reading({ windGust: 3 })]],
   ['exactly 0 mph', [reading({ windSpeed: 0 })]],
   ['reading 60 minutes old', [reading({ observedAt: minutesAgo(60) })]],
-  ['reading translated from a nearby station', [reading({ source: 'translated', _originalSource: 'wu-pws' })]],
 ];
 const notCalm = [
   ['12 mph', [reading({ windSpeed: 12, windGust: 18 })]],
@@ -148,6 +157,8 @@ describe.each([
 ])('%s from a live fetch', (_name, handler) => {
   it.each([
     ['null wind speed', { [OWN]: reading({ windSpeed: null }) }],
+    ['negative wind speed', { [OWN]: reading({ windSpeed: -1 }) }],
+    ['reading with no time', { [OWN]: reading({ observedAt: undefined }) }],
     ['stale reading', { [OWN]: reading({ observedAt: minutesAgo(61) }) }],
     ['only another station answers', { [OTHER]: reading() }],
     ['every source down', {}],
@@ -255,5 +266,59 @@ describe('calm-water pushes from the UDOT readings saved on 2026-12-27', () => {
     const res = { setHeader() {}, end() { return res; }, status() { return res; }, json() { return res; } };
     await dispatchAlerts({ method: 'POST', headers: { 'x-internal-key': 'internal' }, body: {} }, res);
     expect(mocks.pushes).toEqual([]);
+  });
+});
+
+describe('readings that arrive with no time', () => {
+  const observed = (time) => (time ? { date_time: time } : {});
+  let feedNumber = 0;
+  const sources = {
+    NWS: ['utah-lake', (mph, time) => {
+      liveStations = { [OWN]: { windSpeed: mph, windGust: mph, observedAt: time } };
+    }],
+    UDOT: ['strawberry', (mph, time) => {
+      process.env.UDOT_API_KEY = `untimed-${feedNumber++}`; // the feed is cached by key
+      udotFeed = [{
+        StationName: 'US-40 @ MP 41 Co-Op Creek', WindSpeedAvg: String(mph), WindSpeedGust: String(mph),
+        LastUpdated: time ? new Date(time).getTime() / 1000 : null,
+      }];
+    }],
+    Synoptic: ['utah-lake-zigzag', (mph, time) => {
+      process.env.SYNOPTIC_TOKEN = 'test';
+      const wind = { value: mph, ...observed(time) };
+      otherSources = (url) => url.includes('synopticdata.com')
+        && { STATION: [{ STID: 'UID28', OBSERVATIONS: { wind_speed_value_1: wind, wind_gust_value_1: wind } }] };
+    }],
+    Tempest: ['deer-creek', (mph, time) => {
+      otherSources = (url) => url.includes('/station/114523')
+        && { obs: [{ wind_avg: mph / 2.237, wind_gust: mph / 2.237, timestamp: time ? new Date(time).getTime() / 1000 : null }] };
+    }],
+  };
+
+  async function pushesAfterIngest(source, mph, time) {
+    const [lake, set] = sources[source];
+    set(mph, time);
+    const res = { setHeader() {}, status(code) { res.code = code; return res; }, json() { return res; } };
+    await ingest({ method: 'GET', headers: { authorization: 'Bearer cron' } }, res);
+    expect(res.code).toBe(200);
+
+    mocks.tables = {
+      push_subscriptions: [{ user_id: 'u1', endpoint: 'https://push.test/u1', p256dh: 'k', auth_key: 'k' }],
+      user_preferences: [{ user_id: 'u1', default_lake: lake, alerts: { glassNotify: true, windThreshold: 10, severeNotify: true } }],
+    };
+    await dispatchAlerts({ method: 'POST', headers: { 'x-internal-key': 'internal' }, body: {} }, res);
+    return mocks.pushes.map((p) => p.tag);
+  }
+
+  describe.each(Object.keys(sources))('%s', (source) => {
+    it('are not proof of calm', async () => {
+      expect(await pushesAfterIngest(source, 1, undefined)).toEqual([]);
+    });
+    it('still send windy and severe alerts', async () => {
+      expect(await pushesAfterIngest(source, 45, undefined)).toEqual(['wind-threshold', 'severe-weather']);
+    });
+    it('send the calm-water push once they have a time', async () => {
+      expect(await pushesAfterIngest(source, 1, minutesAgo(10))).toEqual(['glass-conditions']);
+    });
   });
 });

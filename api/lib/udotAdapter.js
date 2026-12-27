@@ -74,11 +74,18 @@ function findUdotStation(allStations, stationId) {
   if (matches.length > 1) return { problem: `UDOT has ${matches.length} stations named "${name}"` };
 
   // A broken station stays in the feed with its last reading, sometimes for months.
-  const age = Date.now() - matches[0].LastUpdated * 1000;
-  if (!matches[0].LastUpdated || !(Math.abs(age) <= MAX_READING_AGE_MS)) {
+  // With no time we can't tell, so the reading is kept: dropping it could hide a
+  // severe gust. currentReading() rejects it as proof of calm.
+  const observedAt = readingTime(matches[0]);
+  if (observedAt && Math.abs(Date.now() - observedAt) > MAX_READING_AGE_MS) {
     return { problem: `"${name}" has no reading from the last hour` };
   }
   return { station: matches[0] };
+}
+
+function readingTime({ LastUpdated }) {
+  const time = new Date(LastUpdated ? LastUpdated * 1000 : NaN);
+  return Number.isNaN(time.getTime()) ? null : time;
 }
 
 // A numeric 0 is a real calm reading, not a missing one.
@@ -88,7 +95,7 @@ function windValue(raw) {
 }
 
 function convertUdotToSynoptic(udotStation, synopticId) {
-  const now = new Date(udotStation.LastUpdated * 1000).toISOString();
+  const observedAt = readingTime(udotStation)?.toISOString() ?? null;
 
   const windDir = COMPASS_TO_DEG[udotStation.WindDirection] ?? null;
   const windSpeed = windValue(udotStation.WindSpeedAvg);
@@ -104,14 +111,14 @@ function convertUdotToSynoptic(udotStation, synopticId) {
     ELEVATION: '',
     STATUS: 'ACTIVE',
     OBSERVATIONS: {
-      date_time: now,
-      wind_speed_value_1: { value: windSpeed, date_time: now },
-      wind_direction_value_1: { value: windDir, date_time: now },
-      wind_gust_value_1: { value: windGust, date_time: now },
-      air_temp_value_1: { value: airTemp, date_time: now },
-      relative_humidity_value_1: { value: humidity, date_time: now },
-      altimeter_value_1: { value: null, date_time: now },
-      sea_level_pressure_value_1: { value: null, date_time: now },
+      date_time: observedAt,
+      wind_speed_value_1: { value: windSpeed, date_time: observedAt },
+      wind_direction_value_1: { value: windDir, date_time: observedAt },
+      wind_gust_value_1: { value: windGust, date_time: observedAt },
+      air_temp_value_1: { value: airTemp, date_time: observedAt },
+      relative_humidity_value_1: { value: humidity, date_time: observedAt },
+      altimeter_value_1: { value: null, date_time: observedAt },
+      sea_level_pressure_value_1: { value: null, date_time: observedAt },
     },
     _source: 'udot',
   };
