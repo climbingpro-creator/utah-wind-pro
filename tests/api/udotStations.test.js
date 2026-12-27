@@ -59,6 +59,18 @@ describe('each location that relies on a UDOT station', () => {
   });
 });
 
+// The position check below can't settle these: another Deer Creek station is half
+// a mile away, and NWS doesn't list the other two.
+describe('stations a position can\'t tell apart', () => {
+  it.each([
+    ['UTDCD', 'US-189 @ Deer Creek Dam'],
+    ['UTCHL', 'US-189 @ Charleston'],
+    ['UT7', 'I-15 @ Bluffdale'],
+  ])('%s is %s', async (id, name) => {
+    expect((await latest([id])).map((s) => s.NAME)).toEqual([name]);
+  });
+});
+
 describe('station names', () => {
   it('finds every configured station', async () => {
     const stations = await latest([...UDOT_STATION_IDS]);

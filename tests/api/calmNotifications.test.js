@@ -121,6 +121,7 @@ const notCurrent = [
   ['reading with no time', [reading({ observedAt: null })]],
   ['reading dated in the future', [reading({ observedAt: minutesAgo(-120) })]],
   ['negative wind speed', [reading({ windSpeed: -1 })]],
+  ['negative gust', [reading({ windGust: -9999 })]],
   ['value estimated from a neighboring station', [reading({ source: 'translated', _originalSource: 'wu-pws' })]],
   ['weather-model value stored under the station ID', [reading({ source: 'open-meteo' })]],
   ["lake's own station missing, another one calm", [reading({ stationId: OTHER })]],
@@ -159,6 +160,7 @@ describe.each([
   it.each([
     ['null wind speed', { [OWN]: reading({ windSpeed: null }) }],
     ['negative wind speed', { [OWN]: reading({ windSpeed: -1 }) }],
+    ['negative gust', { [OWN]: reading({ windGust: -9999 }) }],
     ['reading with no time', { [OWN]: reading({ observedAt: undefined }) }],
     ['stale reading', { [OWN]: reading({ observedAt: minutesAgo(61) }) }],
     ['only another station answers', { [OTHER]: reading() }],
@@ -177,10 +179,11 @@ describe("lakes whose own station is too far away, or can't be placed", () => {
   // Over 15 miles, measured from the positions NWS and UDOT publish.
   const tooFar = [
     'fish-lake', 'otter-creek', 'piute', 'minersville', 'panguitch', 'starvation', 'green-a', 'green-b', 'green-c',
-    'rush-lake', 'grantsville', 'stockton-bar', 'echo', 'rockport', 'east-canyon', 'scofield', 'yuba',
+    'rush-lake', 'grantsville', 'stockton-bar', 'echo', 'rockport', 'east-canyon', 'scofield',
+    'weber-upper', 'weber-middle', 'weber-lower',
   ];
-  const unknown = ['weber-upper', 'weber-middle', 'weber-lower', 'deer-creek', 'utah-lake-zigzag', 'utah-lake-mm19', 'flaming-gorge'];
-  const nearest = ['quail-creek', 'hyrum', 'red-fleet', 'provo-lower', 'jordanelle', 'lake-powell', 'steinaker', 'utah-lake-sandy'];
+  const unknown = ['deer-creek', 'utah-lake-zigzag', 'utah-lake-mm19', 'flaming-gorge'];
+  const nearest = ['quail-creek', 'hyrum', 'west-mountain', 'provo-lower', 'jordanelle', 'lake-powell', 'steinaker', 'utah-lake-sandy'];
   const handlers = [['stage 3 alerts', dispatchAlerts], ['push-check', pushCheck], ['fishing alerts', fishingAlerts]];
   const own = (lake, over) => reading({ stationId: getLakeConfig(lake).primary, ...over });
   // Only airports can be served live here; UDOT, Tempest and Synoptic stations need a key.
@@ -196,6 +199,24 @@ describe("lakes whose own station is too far away, or can't be placed", () => {
     });
   });
 
+  it('sends one for Yuba, 13 miles from its station by its saved point', async () => {
+    expect(await calmPushes(dispatchAlerts, { lake: 'yuba', snapshot: [own('yuba', { source: 'udot' })] })).toHaveLength(1);
+  });
+
+  it('accepts an unlisted station once its position is confirmed, and only that one', async () => {
+    const { CONFIRMED_STATION_POSITIONS } = await import('../../api/lib/stationDistance.js');
+    const snapshot = [own('flaming-gorge')];
+    expect(await calmPushes(dispatchAlerts, { lake: 'flaming-gorge', snapshot })).toEqual([]);
+    try {
+      CONFIRMED_STATION_POSITIONS.KFGR = [40.9, -109.43];
+      expect(await calmPushes(dispatchAlerts, { lake: 'flaming-gorge', snapshot })).toHaveLength(1);
+      mocks.pushes.length = 0;
+      expect(await calmPushes(dispatchAlerts, { lake: 'utah-lake-zigzag', snapshot: [own('utah-lake-zigzag')] })).toEqual([]);
+    } finally {
+      delete CONFIRMED_STATION_POSITIONS.KFGR;
+    }
+  });
+
   describe.each(handlers)('%s from a live fetch', (_name, handler) => {
     it.each([...tooFar, ...unknown].filter(airport))('sends no calm-water push for %s', async (lake) => {
       expect(await calmPushes(handler, { lake, live: live(lake) })).toEqual([]);
@@ -205,7 +226,7 @@ describe("lakes whose own station is too far away, or can't be placed", () => {
     });
   });
 
-  describe.each([['stage 3 alerts', dispatchAlerts, 'snapshot'], ['stage 3 alerts', dispatchAlerts, 'live'], ['push-check', pushCheck, 'live']])('%s, %s', (_name, handler, from) => {
+  describe.each([['stage 3 alerts', 'snapshot', dispatchAlerts], ['stage 3 alerts', 'live', dispatchAlerts], ['push-check', 'live', pushCheck]])('%s, %s', (_name, from, handler) => {
     it.each([...tooFar, ...unknown].filter((lake) => from === 'snapshot' || airport(lake)))('still sends windy and severe alerts for %s', async (lake) => {
       const wind = { windSpeed: 45, windGust: 45 };
       const setUp = from === 'snapshot' ? { snapshot: [own(lake, wind)] } : { live: live(lake, wind) };
@@ -353,6 +374,20 @@ describe('readings that arrive with no time', () => {
     await dispatchAlerts({ method: 'POST', headers: { 'x-internal-key': 'internal' }, body: {} }, res);
     return mocks.pushes.map((p) => p.tag);
   }
+
+  it('stores a Weather Underground reading with an unknown time, not the current time', async () => {
+    vi.stubEnv('WU_API_KEY', 'test');
+    otherSources = (url) => url.includes('api.weather.com')
+      && { observations: [{ stationID: url.match(/stationId=(\w+)/)[1], imperial: { windSpeed: 1, windGust: 1 } }] };
+    const res = { setHeader() {}, status() { return res; }, json() { return res; } };
+    await ingest({ method: 'GET', headers: { authorization: 'Bearer cron' } }, res);
+    vi.unstubAllEnvs();
+
+    const stored = Object.entries(redis).filter(([key]) => key.startsWith('obs:') && key !== 'obs:index')
+      .flatMap(([, value]) => JSON.parse(value).stations ?? []).filter((s) => s.source === 'wu-pws');
+    expect(stored.length).toBeGreaterThan(0);
+    expect(new Set(stored.map((s) => s.observedAt))).toEqual(new Set([null]));
+  });
 
   describe.each(Object.keys(sources))('%s', (source) => {
     it('are not proof of calm', async () => {

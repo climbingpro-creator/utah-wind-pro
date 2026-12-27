@@ -34,6 +34,7 @@ export function currentReading(stations, lakeId, now = Date.now()) {
   const stationId = getLakeConfig(lakeId).primary;
   const s = stations?.find(r => r.stationId === stationId);
   if (!s || !Number.isFinite(s.windSpeed) || s.windSpeed < 0) return null;
+  if (s.windGust < 0) return null; // a sensor error code, so the speed can't be trusted either
   if (!MEASURED_SOURCES.has(s.source)) return null;
 
   const age = now - new Date(s.observedAt ?? NaN).getTime();

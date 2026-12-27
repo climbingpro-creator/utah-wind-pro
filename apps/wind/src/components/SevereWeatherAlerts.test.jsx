@@ -47,6 +47,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -96,6 +97,17 @@ describe('weather alert panel', () => {
     expect(new Date().getDate()).toBe(27);
     expect(after).toContain('High Wind Warning');
     expect(after).toMatch(/These are from Sat, Dec 26,? (at )?11:55\sPM and may be out of date/);
+  });
+
+  // In Utah the UTC date changes at 5 or 6 PM, so a UTC comparison gets both wrong.
+  it.each([
+    ['5:05 PM the same day', '2026-12-26T23:55:00Z', /These are from 4:55:00\sPM and/],
+    ['12:05 AM the next day', '2026-12-27T06:55:00Z', /These are from Sat, Dec 26,? (at )?11:55\sPM and/],
+  ])('decides whether to add the date by local time: %s', async (_case, fetched, note) => {
+    vi.stubEnv('TZ', 'America/Denver');
+    vi.setSystemTime(new Date(fetched));
+    await open(answer({ features: [warning] }));
+    expect(await refresh(fail('Network Error', 'ERR_NETWORK'))).toMatch(note);
   });
 
   it('stops saying clear when a refresh fails, and recovers on the next answer', async () => {

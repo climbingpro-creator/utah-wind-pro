@@ -12,8 +12,8 @@ export const MAX_CALM_STATION_MILES = 15;
 // Positions as published by UDOT for its stations and by the National Weather
 // Service (api.weather.gov/stations/{id}) for the rest, read 2026-12-27.
 // Don't copy these from the other station tables in this repo: many of those
-// are more than 10 miles off. A station neither one lists is left out, so its
-// distance is unknown and its lakes get no calm-water push.
+// are more than 10 miles off. A station neither one lists has an unknown distance,
+// so its lakes get no calm-water push. Today: UID28, TEMPEST_DC and KFGR.
 export const PUBLISHED_STATION_POSITIONS = {
   KPVU: [40.2239, -111.7253],
   AMFKM: [40.3401, -111.801],
@@ -40,8 +40,13 @@ export const PUBLISHED_STATION_POSITIONS = {
   UTMON: [41.4446, -111.5056],
 };
 
-// The same points as LAKE_CONFIGS in packages/weather, which plain Node can't
-// import. The three Weber River locations have no point there.
+// Stations NWS and UDOT don't list, once a person has confirmed where they are.
+// This is the only way to accept one. Say who confirmed it and when, e.g.
+//   TEMPEST_DC: [40.4588, -111.4727], // at Barbed Wire Beach, confirmed by <name>, <date>
+export const CONFIRMED_STATION_POSITIONS = {
+};
+
+// The same points as LAKE_CONFIGS in packages/weather, which plain Node can't import.
 export const LAKE_POSITIONS = {
   'utah-lake-zigzag': [40.3027, -111.88],
   'utah-lake-lincoln': [40.1437, -111.8019],
@@ -73,13 +78,21 @@ export const LAKE_POSITIONS = {
   'green-c': [40.825, -109.025],
   starvation: [40.1855, -110.4415],
   steinaker: [40.5262, -109.534],
+  'red-fleet': [40.5748, -109.4635],
   'flaming-gorge': [41.0385, -109.5725],
+  yuba: [39.405, -111.928],
   scofield: [39.7865, -111.1518],
+  'otter-creek': [38.352, -111.987],
   'fish-lake': [38.5462, -111.7135],
+  minersville: [38.213, -112.874],
+  piute: [38.328, -112.162],
   panguitch: [37.713, -112.653],
   'sand-hollow': [37.1072, -113.385],
   'quail-creek': [37.192, -113.378],
   'lake-powell': [37.0173, -111.4858],
+  'sulfur-creek': [41.095, -110.955],
+  'rush-lake': [40.5, -112.37],
+  grantsville: [40.59, -112.44],
   'potm-south': [40.445, -111.915],
   'potm-north': [40.46, -111.9],
   inspo: [40.3, -111.64],
@@ -88,22 +101,17 @@ export const LAKE_POSITIONS = {
   'powder-mountain': [41.38, -111.78],
   'monte-cristo': [41.45, -111.5],
 
-  // LAKE_CONFIGS puts these 1 to 8 miles from the water, so these are the
-  // lakes' centers on OpenStreetMap.
-  'red-fleet': [40.5779, -109.429],
-  yuba: [39.3105, -111.925],
-  'otter-creek': [38.2034, -111.9885],
-  minersville: [38.2354, -112.8149],
-  piute: [38.2943, -112.2067],
-  'sulfur-creek': [41.1504, -110.8256],
-  'rush-lake': [40.4299, -112.395],
-  grantsville: [40.5418, -112.506],
+  // Not in LAKE_CONFIGS. From apps/water/src/components/FishingMode.jsx.
+  'weber-upper': [40.725, -111.355],
+  'weber-middle': [40.895, -111.401],
+  'weber-lower': [41.04, -111.665],
 };
 
 /** @returns {number|null} miles, or null when either position is unknown */
 export function milesToOwnStation(lakeId) {
   const lake = LAKE_POSITIONS[lakeId];
-  const station = PUBLISHED_STATION_POSITIONS[getLakeConfig(lakeId)?.primary];
+  const stationId = getLakeConfig(lakeId)?.primary;
+  const station = PUBLISHED_STATION_POSITIONS[stationId] ?? CONFIRMED_STATION_POSITIONS[stationId];
   if (!lake || !station) return null;
 
   const rad = Math.PI / 180;
