@@ -13,7 +13,7 @@ export const MAX_CALM_STATION_MILES = 15;
 // Service (api.weather.gov/stations/{id}) for the rest, read 2026-12-27.
 // Don't copy these from the other station tables in this repo: many of those
 // are more than 10 miles off. A station neither one lists has an unknown distance,
-// so its lakes get no calm-water push. Today: UID28, TEMPEST_DC and KFGR.
+// so its lakes get no calm-water push. Today: UID28 and KFGR.
 export const PUBLISHED_STATION_POSITIONS = {
   KPVU: [40.2239, -111.7253],
   AMFKM: [40.3401, -111.801],
@@ -40,10 +40,11 @@ export const PUBLISHED_STATION_POSITIONS = {
   UTMON: [41.4446, -111.5056],
 };
 
-// Stations NWS and UDOT don't list, once a person has confirmed where they are.
-// This is the only way to accept one. Say who confirmed it and when, e.g.
-//   TEMPEST_DC: [40.4588, -111.4727], // at Barbed Wire Beach, confirmed by <name>, <date>
+// Stations NWS and UDOT don't list, whose position in this app a person has confirmed.
+// This is the only way to accept one. Say who confirmed it and when.
 export const CONFIRMED_STATION_POSITIONS = {
+  // Barbed Wire Beach. Tyler Lyon confirmed on 2026-12-27 that this station is at Deer Creek.
+  TEMPEST_DC: [40.4588, -111.4727],
 };
 
 // The same points as LAKE_CONFIGS in packages/weather, which plain Node can't import.

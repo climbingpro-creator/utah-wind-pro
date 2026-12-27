@@ -182,7 +182,7 @@ describe("lakes whose own station is too far away, or can't be placed", () => {
     'rush-lake', 'grantsville', 'stockton-bar', 'echo', 'rockport', 'east-canyon', 'scofield',
     'weber-upper', 'weber-middle', 'weber-lower',
   ];
-  const unknown = ['deer-creek', 'utah-lake-zigzag', 'utah-lake-mm19', 'flaming-gorge'];
+  const unknown = ['utah-lake-zigzag', 'utah-lake-mm19', 'flaming-gorge'];
   const nearest = ['quail-creek', 'hyrum', 'west-mountain', 'provo-lower', 'jordanelle', 'lake-powell', 'steinaker', 'utah-lake-sandy'];
   const handlers = [['stage 3 alerts', dispatchAlerts], ['push-check', pushCheck], ['fishing alerts', fishingAlerts]];
   const own = (lake, over) => reading({ stationId: getLakeConfig(lake).primary, ...over });
@@ -203,18 +203,22 @@ describe("lakes whose own station is too far away, or can't be placed", () => {
     expect(await calmPushes(dispatchAlerts, { lake: 'yuba', snapshot: [own('yuba', { source: 'udot' })] })).toHaveLength(1);
   });
 
-  it('accepts an unlisted station once its position is confirmed, and only that one', async () => {
-    const { CONFIRMED_STATION_POSITIONS } = await import('../../api/lib/stationDistance.js');
-    const snapshot = [own('flaming-gorge')];
-    expect(await calmPushes(dispatchAlerts, { lake: 'flaming-gorge', snapshot })).toEqual([]);
-    try {
-      CONFIRMED_STATION_POSITIONS.KFGR = [40.9, -109.43];
-      expect(await calmPushes(dispatchAlerts, { lake: 'flaming-gorge', snapshot })).toHaveLength(1);
-      mocks.pushes.length = 0;
-      expect(await calmPushes(dispatchAlerts, { lake: 'utah-lake-zigzag', snapshot: [own('utah-lake-zigzag')] })).toEqual([]);
-    } finally {
-      delete CONFIRMED_STATION_POSITIONS.KFGR;
-    }
+  // Neither NWS nor UDOT lists Deer Creek's station. Tyler Lyon confirmed that it is at the lake.
+  describe.each([['stage 3 alerts', dispatchAlerts], ['fishing alerts', fishingAlerts]])('%s for Deer Creek', (_name, handler) => {
+    const pushes = (snapshot) => calmPushes(handler, { lake: 'deer-creek', snapshot });
+    const tempest = (over) => reading({ stationId: 'TEMPEST_DC', source: 'tempest', ...over });
+
+    it('sends one from a fresh reading of its own station', async () => {
+      expect(await pushes([tempest()])).toHaveLength(1);
+    });
+    it.each([
+      ['its reading is 61 minutes old', [tempest({ observedAt: minutesAgo(61) })]],
+      ['its reading is a model value', [tempest({ source: 'open-meteo' })]],
+      ['it is windy', [tempest({ windSpeed: 12, windGust: 18 })]],
+      ['only other stations are calm', ['KHCR', 'TEMPEST_111255', 'KUTHEBER26'].map((stationId) => reading({ stationId }))],
+    ])('sends none when %s', async (_case, snapshot) => {
+      expect(await pushes(snapshot)).toEqual([]);
+    });
   });
 
   describe.each(handlers)('%s from a live fetch', (_name, handler) => {
@@ -396,10 +400,8 @@ describe('readings that arrive with no time', () => {
     it('still send windy and severe alerts', async () => {
       expect(await pushesAfterIngest(source, 45, undefined)).toEqual(['wind-threshold', 'severe-weather']);
     });
-    // Deer Creek's Tempest station isn't listed by NWS or UDOT, so its distance is unknown.
-    const expected = source === 'Tempest' ? [] : ['glass-conditions'];
-    it(`${expected.length ? 'send' : 'send no'} calm-water push once they have a time`, async () => {
-      expect(await pushesAfterIngest(source, 1, minutesAgo(10))).toEqual(expected);
+    it('are proof of calm once they have a time', async () => {
+      expect(await pushesAfterIngest(source, 1, minutesAgo(10))).toEqual(['glass-conditions']);
     });
   });
 });
