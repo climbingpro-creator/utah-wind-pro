@@ -9,12 +9,15 @@
  *   { action: "remove" }                      — deletes the number and its confirmation
  *   { action: "status" }                      — what the settings screen should show
  *
+ * Code requests are limited; see lib/codeLimit.js. A refusal says when to try again.
+ *
  * A new number stays pending until its code is entered, so an earlier confirmed number
  * keeps working. Stores verification state in user_preferences.alerts JSONB to avoid
  * schema changes; see lib/smsConsent.js.
  */
 import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import { verifyAuth, getSupabase } from './lib/supabase.js';
+import { clientIp, reserveCodeText } from './lib/codeLimit.js';
 import { isSmsConfigured, trySms } from './lib/sendSessionAlert.js';
 import {
   DEFAULT_ALERTS, confirmedPhone, readPreferences, toUsPhone, withoutConsent,
@@ -37,6 +40,19 @@ function isLive(pending) {
 function withPending(alerts, pending) {
   const { sms_pending: _old, sms_code: _code, sms_code_sent_at: _sentAt, ...rest } = alerts;
   return pending ? { ...rest, sms_pending: pending } : rest;
+}
+
+function refuseCode(res, { limit, retryAt }) {
+  if (!retryAt) {
+    return res.status(503).json({ sent: false, reason: 'limit-unavailable', error: "We can't send codes right now. Try again in a few minutes." });
+  }
+  res.setHeader('Retry-After', String(Math.max(1, Math.ceil((new Date(retryAt) - Date.now()) / 1000))));
+  return res.status(429).json({
+    sent: false,
+    reason: limit === 'everyone' ? 'daily-cap' : 'too-many-codes',
+    retryAt,
+    error: 'Too many codes requested. Try again later.',
+  });
 }
 
 async function save(supabase, userId, fields) {
@@ -72,8 +88,11 @@ export default async function handler(req, res) {
         return res.status(200).json({ sent: false, reason: 'twilio-not-configured' });
       }
 
-      const code = String(randomInt(100000, 1000000));
       const before = (await readPreferences(supabase, userId))?.alerts || DEFAULT_ALERTS;
+      const place = await reserveCodeText({ purpose: 'session-alerts', accountId: userId, phone, ip: clientIp(req) });
+      if (!place.allowed) return refuseCode(res, place);
+
+      const code = String(randomInt(100000, 1000000));
       const pending = {
         phone,
         hash: hashCode(userId, phone, code),

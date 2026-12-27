@@ -1,5 +1,6 @@
 // Runs the real handlers and the real Supabase client. Every network call is
 // answered below, and an unknown address fails the test, so no text is sent.
+import RedisMock from 'ioredis-mock';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => {
@@ -35,6 +36,8 @@ let pushSubs;
 let texts;
 let twilio;
 let failDb;
+let limiterDown; // answers for Redis when a code is requested, if set
+const redis = new RedisMock(); // runs the real limit script
 
 const useTwilio = (on) => {
   const values = { TWILIO_ACCOUNT_SID: 'ACtest', TWILIO_AUTH_TOKEN: 'test', TWILIO_FROM_NUMBER: '+18005550100' };
@@ -70,7 +73,9 @@ function database(table, method, url, body, single) {
   return json(single ? found[0] : found, method === 'POST' ? 201 : 200);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await redis.flushall();
+  limiterDown = null;
   vi.useFakeTimers({ toFake: ['Date'], now: NOON });
   for (const level of ['log', 'warn', 'error']) vi.spyOn(console, level).mockImplementation(() => {});
   row = null;
@@ -89,10 +94,17 @@ beforeEach(() => {
       texts.push(text);
       return twilio(text);
     }
-    if (url.pathname === '/auth/v1/user') return json({ id: 'u1', aud: 'authenticated' });
+    if (url.pathname === '/auth/v1/user') {
+      return json({ id: new Headers(init.headers).get('authorization').replace('Bearer ', ''), aud: 'authenticated' });
+    }
     if (url.host === 'db.test') {
       const single = String(new Headers(init.headers).get('accept')).includes('vnd.pgrst.object');
       return database(url.pathname.split('/').pop(), method, url, init.body && JSON.parse(init.body), single);
+    }
+    if (url.host === 'redis.test' && JSON.parse(init.body)[0] === 'eval') {
+      if (limiterDown) return limiterDown(init);
+      const [, script, count, ...args] = JSON.parse(init.body);
+      return json({ result: await redis.eval(script, count, ...args) });
     }
     if (url.host === 'redis.test') {
       const hourly = Array.from({ length: 5 }, (_, i) => ({ time: new Date(Date.now() + i * 3600000).toISOString(), speed: 18, dir: 'S', text: 'Sunny' }));
@@ -106,18 +118,27 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
-async function call(handler, body, { method = 'POST', headers = { authorization: 'Bearer a.b.c' } } = {}) {
+async function call(handler, body, { method = 'POST', headers = { authorization: 'Bearer u1' } } = {}) {
   const res = {
-    setHeader() {}, status(code) { this.code = code; return this; },
+    headers: {}, setHeader(name, value) { this.headers[name] = value; },
+    status(code) { this.code = code; return this; },
     json(reply) { this.body = structuredClone(reply); return this; }, end() { return this; },
   };
   await handler({ method, headers, body, query: {} }, res);
   return res;
 }
-const sendCode = (phone = PHONE) => call(smsVerify, { action: 'send-code', phone, consent: '2026-12-27' });
+const sendCode = (phone = PHONE, { user = 'u1', ip = '203.0.113.1' } = {}) => call(
+  smsVerify, { action: 'send-code', phone, consent: '2026-12-27' },
+  { headers: { authorization: `Bearer ${user}`, 'x-forwarded-for': ip } },
+);
+const MINUTE = 60 * 1000;
+const later = (ms) => vi.setSystemTime(Date.now() + ms);
+const number = (i) => `+1801555${String(1000 + i)}`;
+const crowd = (count, request) => Promise.all(Array.from({ length: count }, (_, i) => sendCode(...request(i))));
 const verify = (code) => call(smsVerify, { action: 'verify', code });
 const status = async () => (await call(smsVerify, { action: 'status' })).body;
 const codeIn = (text) => text.Body.match(/\d{6}/)[0];
@@ -296,8 +317,9 @@ describe('confirming a number', () => {
 
   it('keeps an earlier code working when a resend fails', async () => {
     await sendCode();
+    later(MINUTE);
     twilio = () => json({}, 500);
-    await sendCode();
+    expect((await sendCode()).body.reason).toBe('sms-failed');
     twilio = () => json({}, 201);
     expect((await verify(codeIn(texts[0]))).body).toEqual({ verified: true });
   });
@@ -327,5 +349,125 @@ describe('confirming a number', () => {
     expect(row.alerts).toEqual(DEFAULTS);
     await runAlerts();
     expect(texts).toHaveLength(0);
+  });
+});
+
+describe('limits on code requests', () => {
+  const ipOf = (i) => `198.51.${i >> 8}.${i & 255}`;
+
+  it('texts one number once when many accounts ask at the same moment', async () => {
+    const replies = await crowd(50, (i) => [PHONE, { user: `u${i}`, ip: ipOf(i) }]);
+    expect(texts).toHaveLength(1);
+    expect(replies.filter(r => r.body.sent)).toHaveLength(1);
+    expect(replies.filter(r => r.code === 429)).toHaveLength(49);
+  });
+
+  it('texts one number at most 3 times in any 24 hours, however many accounts ask', async () => {
+    for (let i = 0; i < 24 * 4; i++) {
+      await sendCode(PHONE, { user: `u${i}`, ip: ipOf(i) });
+      later(15 * MINUTE - 1);
+    }
+    expect(texts).toHaveLength(3);
+  });
+
+  it('texts at most 5 codes a day for one account, even all at once', async () => {
+    await crowd(50, (i) => [number(i), { ip: ipOf(i) }]);
+    expect(texts).toHaveLength(5);
+  });
+
+  it('texts at most 10 codes an hour for one IP address, even all at once', async () => {
+    await crowd(50, (i) => [number(i), { user: `u${i}` }]);
+    expect(texts).toHaveLength(10);
+    later(60 * MINUTE);
+    expect((await sendCode(number(99), { user: 'u99' })).body.sent).toBe(true);
+  });
+
+  it('counts one IPv6 network as one address', async () => {
+    await crowd(30, (i) => [number(i), { user: `u${i}`, ip: i % 2 ? `2001:db8:0:1::${i.toString(16)}` : `2001:db8::1:0:0:0:${i.toString(16)}` }]);
+    expect(texts).toHaveLength(10);
+    await sendCode(number(99), { user: 'u99', ip: '2001:db8:0:2::1' });
+    expect(texts).toHaveLength(11);
+  });
+
+  it('shares one limit between callers with no IP address', async () => {
+    await crowd(20, (i) => [number(i), { user: `u${i}`, ip: '' }]);
+    expect(texts).toHaveLength(10);
+  });
+
+  it('stops at 100 codes a day in total, even all at once', async () => {
+    const replies = await crowd(150, (i) => [number(i), { user: `u${i}`, ip: ipOf(i) }]);
+    expect(texts).toHaveLength(100);
+    expect(replies.filter(r => r.body.reason === 'daily-cap')).toHaveLength(50);
+  });
+
+  it('keeps texting session alerts after the daily cap is reached or the limiter is down', async () => {
+    await crowd(150, (i) => [number(i), { user: `u${i}`, ip: ipOf(i) }]);
+    limiterDown = () => { throw new Error('offline'); };
+    texts = [];
+    row = { user_id: 'u1', phone: PHONE, alerts: { ...DEFAULTS, ...confirmed() } };
+    await runAlerts();
+    expect(texts).toHaveLength(1);
+  });
+
+  it('says when to try again, and a try at that time works', async () => {
+    await sendCode();
+    later(20 * 1000);
+    const refused = await sendCode();
+    expect(refused.code).toBe(429);
+    expect(refused.body).toMatchObject({ sent: false, reason: 'too-many-codes', retryAt: new Date(NOON.getTime() + MINUTE).toISOString() });
+    expect(refused.headers['Retry-After']).toBe('40');
+    vi.setSystemTime(new Date(refused.body.retryAt));
+    expect((await sendCode()).body.sent).toBe(true);
+  });
+
+  it('gives the longest wait when several limits are reached', async () => {
+    for (let i = 0; i < 3; i++) { await sendCode(); later(MINUTE); }
+    later(-MINUTE + 1000);
+    expect((await sendCode()).body.retryAt).toBe(new Date(NOON.getTime() + 24 * 60 * MINUTE).toISOString());
+  });
+
+  it('does not count refused requests', async () => {
+    await sendCode();
+    for (let i = 0; i < 30; i++) await sendCode();
+    later(MINUTE);
+    expect((await sendCode()).body.sent).toBe(true);
+  });
+
+  it('leaves the code already sent, and the confirmed number, alone when it refuses', async () => {
+    await sendCode();
+    const before = structuredClone(row);
+    await sendCode();
+    expect(row).toEqual(before);
+    expect((await verify(codeIn(texts[0]))).body).toEqual({ verified: true });
+  });
+
+  it.each([
+    ['is unreachable', () => { limiterDown = () => { throw new Error('offline'); }; }],
+    ['answers with an error', () => { limiterDown = () => json({ error: 'ERR max requests limit exceeded' }, 400); }],
+    ['answers with nonsense', () => { limiterDown = () => json({ result: 'OK' }); }],
+    ['is not configured', () => vi.stubEnv('UPSTASH_REDIS_REST_URL', '')],
+  ])('refuses codes and saves nothing when the limiter %s', async (_name, arrange) => {
+    arrange();
+    const res = await sendCode();
+    expect(res.code).toBe(503);
+    expect(res.body).toMatchObject({ sent: false, reason: 'limit-unavailable' });
+    expect(texts).toHaveLength(0);
+    expect(row).toBeNull();
+  });
+
+  it('refuses codes when the limiter never answers', async () => {
+    limiterDown = ({ signal }) => new Promise((_resolve, reject) => {
+      if (!signal) return; // would hang until the test times out
+      signal.addEventListener('abort', () => reject(signal.reason));
+    });
+    expect((await sendCode()).code).toBe(503);
+    expect(texts).toHaveLength(0);
+  }, 6000);
+
+  it('never sends a phone number or IP address to Redis', async () => {
+    await sendCode();
+    const keys = await redis.keys('*');
+    expect(keys.length).toBeGreaterThan(0);
+    expect(keys.join()).not.toMatch(/8015550100|203\.0\.113/);
   });
 });
