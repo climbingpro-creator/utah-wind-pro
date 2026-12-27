@@ -10,6 +10,8 @@
  *   - Moon phase (pure math)
  */
 
+import { nwsWindToMph } from '../../packages/weather/src/utils/nwsWind.js';
+
 const NWS_USER_AGENT = '(notwindy.com, hello@utahwindfinder.com)';
 
 // ── Moon Phase ──────────────────────────────────────────────────
@@ -82,8 +84,10 @@ export async function fetchNwsObservation(locationId, timestamp) {
     const obs = data?.features?.[0]?.properties;
     if (!obs) return null;
 
-    const windSpeed = obs.windSpeed?.value != null ? Math.round(obs.windSpeed.value * 2.237) : null;
-    const windGust = obs.windGust?.value != null ? Math.round(obs.windGust.value * 2.237) : null;
+    const speedMph = nwsWindToMph(obs.windSpeed);
+    const gustMph = nwsWindToMph(obs.windGust);
+    const windSpeed = speedMph != null ? Math.round(speedMph) : null;
+    const windGust = gustMph != null ? Math.round(gustMph) : null;
     const windDir = obs.windDirection?.value ?? null;
     const temp = obs.temperature?.value != null ? Math.round(obs.temperature.value * 9 / 5 + 32) : null;
     const pressure = obs.barometricPressure?.value != null ? Math.round(obs.barometricPressure.value / 100 * 10) / 10 : null;

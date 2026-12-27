@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { getAllStationIds } from '../config/lakeStations';
+import { nwsWindToMph } from '../utils/nwsWind';
 import { apiUrl } from '../utils/platform';
 
 const IS_PRODUCTION = import.meta.env.PROD;
@@ -460,13 +461,9 @@ class WeatherService {
             temperature: obs.temperature?.value != null 
               ? (obs.temperature.value * 9/5) + 32 // C to F
               : null,
-            windSpeed: obs.windSpeed?.value != null
-              ? obs.windSpeed.value * 2.237 // m/s to mph
-              : null,
+            windSpeed: nwsWindToMph(obs.windSpeed),
             windDirection: obs.windDirection?.value,
-            windGust: obs.windGust?.value != null
-              ? obs.windGust.value * 2.237
-              : null,
+            windGust: nwsWindToMph(obs.windGust),
             pressure: obs.barometricPressure?.value != null
               ? obs.barometricPressure.value / 100 // Pa to mb
               : null,
