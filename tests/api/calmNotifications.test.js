@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import morning from './fixtures/udot-2026-12-27.json';
 
 const mocks = vi.hoisted(() => {
   Object.assign(process.env, {
@@ -32,6 +33,7 @@ const { default: dispatchAlerts } = await import('../../api/internal/3-dispatch-
 const { default: pushCheck } = await import('../../api/cron/push-check.js');
 const { default: fishingAlerts } = await import('../../api/internal/5-fishing-alerts.js');
 const { fetchUdotLatest } = await import('../../api/lib/udotAdapter.js');
+const { getLakeConfig } = await import('../../api/lib/stations.js');
 
 const NOW = new Date('2026-12-26T19:00:00Z');
 const OWN = 'KPVU'; // configured station for utah-lake
@@ -49,6 +51,7 @@ const forecast = (speed) => ({
 
 let redis;
 let liveStations;
+let udotFeed;
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'], now: NOW });
@@ -58,12 +61,14 @@ beforeEach(() => {
   mocks.pushes.length = 0;
   redis = {};
   liveStations = {};
+  udotFeed = null;
   vi.stubGlobal('fetch', async (url, init = {}) => {
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
     if (String(url).startsWith('http://redis.test')) {
       const [command, key] = JSON.parse(init.body);
       return json({ result: command === 'LRANGE' ? redis[key] ?? [] : redis[key] ?? null });
     }
+    if (udotFeed && String(url).includes('udottraffic.utah.gov')) return json(udotFeed);
     const station = String(url).match(/stations\/(\w+)\/observations\/latest/)?.[1];
     if (station && liveStations[station]) {
       const { windSpeed, windGust, observedAt } = liveStations[station];
@@ -75,6 +80,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete process.env.UDOT_API_KEY;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -178,10 +184,76 @@ describe('UDOT wind values', () => {
     ['N/A', null],
   ])('reads %j as %j', async (raw, expected) => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify([
-      { StationName: 'US-40 @ Daniels', LastUpdated: NOW.getTime() / 1000, WindSpeedAvg: raw, WindSpeedGust: raw },
+      { StationName: 'US-40 @ MP 41 Co-Op Creek', LastUpdated: NOW.getTime() / 1000, WindSpeedAvg: raw, WindSpeedGust: raw },
     ])));
     const [station] = await fetchUdotLatest(['UTCOP'], `key-${JSON.stringify(raw)}`);
     expect(station.OBSERVATIONS.wind_speed_value_1.value).toBe(expected);
     expect(station.OBSERVATIONS.wind_gust_value_1.value).toBe(expected);
+  });
+});
+
+describe('calm-water pushes from the UDOT readings saved on 2026-12-27', () => {
+  const CO_OP = 'US-40 @ MP 41 Co-Op Creek';
+  const change = (name, over) => morning.stations.map((s) => (s.StationName === name ? { ...s, ...over } : s));
+  let feedNumber = 0;
+
+  beforeEach(() => vi.setSystemTime(new Date('2026-12-27T16:05:00Z')));
+
+  async function pushesFor(handler, lake, feed = morning.stations) {
+    udotFeed = feed;
+    process.env.UDOT_API_KEY = `feed-${feedNumber++}`; // the feed is cached by key
+    if (handler !== fishingAlerts) return calmPushes(handler, { lake });
+    // Fishing alerts read UDOT stations from the stored snapshot, not live.
+    const [own] = await fetchUdotLatest([getLakeConfig(lake).primary], process.env.UDOT_API_KEY);
+    const wind = own?.OBSERVATIONS;
+    const snapshot = own ? [reading({
+      stationId: own.STID, source: own._source, observedAt: wind.date_time,
+      windSpeed: wind.wind_speed_value_1.value, windGust: wind.wind_gust_value_1.value,
+    })] : [];
+    return calmPushes(handler, { lake, snapshot });
+  }
+
+  describe.each([
+    ['stage 3 alerts', dispatchAlerts],
+    ['push-check', pushCheck],
+    ['fishing alerts', fishingAlerts],
+  ])('%s', (_name, handler) => {
+    it.each([
+      'strawberry', 'strawberry-ladders', 'strawberry-bay', 'strawberry-view', 'strawberry-river',
+    ])('sends none for %s, where Co-Op Creek gusted 7.5 mph', async (lake) => {
+      expect(await pushesFor(handler, lake)).toEqual([]);
+    });
+    it('sends none for Powder Mountain or Bear Lake, which were not calm', async () => {
+      expect(await pushesFor(handler, 'powder-mountain')).toEqual([]);
+      expect(await pushesFor(handler, 'bear-lake')).toEqual([]);
+    });
+    it('sends one for Pineview, which was calm', async () => {
+      const pushes = await pushesFor(handler, 'pineview');
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0].body).toContain('2 mph');
+    });
+    it('sends one for Bear Lake once its own station is calm', async () => {
+      const feed = change('US-89 @ MP 498 Garden City', { WindSpeedAvg: '1.00', WindSpeedGust: '2.00' });
+      expect(await pushesFor(handler, 'bear-lake', feed)).toHaveLength(1);
+    });
+    it('sends one for Strawberry once Co-Op Creek is calm', async () => {
+      expect(await pushesFor(handler, 'strawberry', change(CO_OP, { WindSpeedAvg: '1.00', WindSpeedGust: '2.00' }))).toHaveLength(1);
+    });
+    it('sends none when UDOT renames the station', async () => {
+      const renamed = change(CO_OP, { StationName: 'US-40 @ Co-Op Creek', WindSpeedAvg: '0.00', WindSpeedGust: '0.00' });
+      expect(await pushesFor(handler, 'strawberry', renamed)).toEqual([]);
+    });
+  });
+
+  it("does not repeat Monte Cristo's six-day-old wind as a windy alert", async () => {
+    udotFeed = morning.stations;
+    process.env.UDOT_API_KEY = `feed-${feedNumber++}`;
+    mocks.tables = {
+      push_subscriptions: [{ user_id: 'u1', endpoint: 'https://push.test/u1', p256dh: 'k', auth_key: 'k' }],
+      user_preferences: [{ user_id: 'u1', default_lake: 'monte-cristo', alerts: { windThreshold: 10 } }],
+    };
+    const res = { setHeader() {}, end() { return res; }, status() { return res; }, json() { return res; } };
+    await dispatchAlerts({ method: 'POST', headers: { 'x-internal-key': 'internal' }, body: {} }, res);
+    expect(mocks.pushes).toEqual([]);
   });
 });
