@@ -550,7 +550,8 @@ if (process.argv.includes('--report')) {
     untold.delegate.onBack();
     untold.alerts().at(-1).reply(502);
 
-    for (const [app, text] of [[failed, FAILURE_HEADLINE], [refused, FAILURE_HEADLINE], [alone, 'No emergency contacts'], [untold, 'CONTACTS NOT TOLD']]) {
+    const unpaired = loadApp({ token: null });
+    for (const [app, text] of [[unpaired, 'Watch not paired'], [failed, FAILURE_HEADLINE], [refused, FAILURE_HEADLINE], [alone, 'No emergency contacts'], [untold, 'CONTACTS NOT TOLD']]) {
       const { y, font } = app.screen().find((d) => d.text === text && d.color === 'COLOR_RED');
       const roundWidth = 2 * Math.sqrt(130 ** 2 - (130 - y) ** 2);
       assert.ok(textWidth(text, font) <= roundWidth, `${text} in ${font} at ${y}`);
