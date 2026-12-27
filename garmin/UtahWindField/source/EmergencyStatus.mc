@@ -11,11 +11,23 @@ module EmergencyStatus {
         return data[name] as Lang.Object or Null;
     }
 
+    //! Null unless the value is a number, because using text as one crashes the app.
+    function number(data as Lang.Object or Null, name as Lang.String) as Lang.Number or Null {
+        var value = field(data, name);
+        return value instanceof Lang.Number ? value as Lang.Number : null;
+    }
+
+    //! Null unless the value is text.
+    function text(data as Lang.Object or Null, name as Lang.String) as Lang.String or Null {
+        var value = field(data, name);
+        return value instanceof Lang.String ? value as Lang.String : null;
+    }
+
     //! True only when the text service accepted a text for at least one contact.
     //! That doesn't prove the text arrived.
     function isAccepted(code as Lang.Number, data as Lang.Object or Null) as Lang.Boolean {
         if (code != 200 || !"armed_and_sent".equals(field(data, "status"))) { return false; }
-        var accepted = field(data, "contacts_accepted") as Lang.Number or Null;
+        var accepted = number(data, "contacts_accepted");
         return accepted != null && accepted > 0;
     }
 

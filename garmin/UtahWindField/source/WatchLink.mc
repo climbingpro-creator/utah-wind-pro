@@ -11,6 +11,7 @@ class WatchLink {
 
     hidden const API_URL = "https://liftforecast.com/api/watch-pair";
     hidden const POLL_SECONDS = 5;
+    hidden const REPLY_MS = 30000;
     hidden const TOKEN_KEY = "alert_token";
     hidden const PENDING_KEY = "alert_token_pending";  // code shown, not entered yet
 
@@ -24,6 +25,7 @@ class WatchLink {
     hidden var _secondsLeft as Lang.Number = 0;
     hidden var _pollIn as Lang.Number = 0;
     hidden var _checking as Lang.Boolean = false;
+    hidden var _checkedAt as Lang.Number = 0;
 
     function initialize() {
         _token = Application.Storage.getValue(TOKEN_KEY) as Lang.String or Null;
@@ -42,8 +44,13 @@ class WatchLink {
 
     //! Asks the server whether this watch is paired and has contacts.
     function check() as Void {
-        if (_checking || (_token == null && _pending == null)) { return; }
+        if (_token == null && _pending == null) { return; }
+        if (_checking) {
+            if (System.getTimer() - _checkedAt < REPLY_MS) { return; }
+            _newRequest();  // an answer that never came must not stop later checks
+        }
         _checking = true;
+        _checkedAt = System.getTimer();
         post(API_URL, { "action" => "status" }, method(:onStatus), _requestId);
     }
 
@@ -84,9 +91,9 @@ class WatchLink {
 
     function onStart(requestId as Lang.Number, responseCode as Lang.Number, data as Lang.Object or Null) as Void {
         if (requestId != _requestId) { return; }
-        var token = EmergencyStatus.field(data, "token") as Lang.String or Null;
-        var letters = EmergencyStatus.field(data, "code") as Lang.String or Null;
-        var seconds = EmergencyStatus.field(data, "expires_in") as Lang.Number or Null;
+        var token = EmergencyStatus.text(data, "token");
+        var letters = EmergencyStatus.text(data, "code");
+        var seconds = EmergencyStatus.number(data, "expires_in");
         if (responseCode != 200 || token == null || letters == null || seconds == null) {
             error = responseCode < 0 ? EmergencyStatus.failureReason(responseCode) : "Couldn't get code (" + responseCode + ")";
         } else {

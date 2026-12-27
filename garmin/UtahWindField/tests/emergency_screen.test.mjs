@@ -70,7 +70,7 @@ const textWidth = (text, font) => text.length * FONT_WIDTHS[font];
 /** `link` is the server's answer to the first check; null leaves it unanswered. */
 function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_test', link = PAIRED, storage = {} } = {}) {
   const env = {
-    accuracy, phone, connection, all: [], timers: [], drawn: [], pushed: [], recording: true, stale: true, device: 'device-id',
+    now: 123456, accuracy, phone, connection, all: [], timers: [], drawn: [], pushed: [], recording: true, stale: true, device: 'device-id',
     storage: { ...(token && { alert_token: token }), ...storage },
   };
   // The session's hazard check keeps one of Garmin's 3 timers.
@@ -86,6 +86,7 @@ function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_t
     constructor(entries) { Object.assign(this, entries); }
     hasKey(key) { return Object.hasOwn(this, key); }
   }
+  const kind = (type) => class { static [Symbol.hasInstance](value) { return typeof value === type; } };
   class Timer {
     constructor() { env.timers.push(this); this.running = false; }
     start(callback, ms, repeat) {
@@ -115,7 +116,7 @@ function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_t
       },
     },
     System: {
-      getTimer: () => 123456,
+      getTimer: () => env.now,
       getDeviceSettings: () => ({
         phoneConnected: env.phone, connectionAvailable: env.connection, uniqueIdentifier: env.device,
       }),
@@ -147,7 +148,7 @@ function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_t
       }),
     },
     Timer: { Timer },
-    Lang: { Dictionary },
+    Lang: { Dictionary, Number: kind('number'), String: kind('string') },
     EndSessionConfirmDelegate: class {},
   };
 
@@ -205,7 +206,10 @@ function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_t
     link: () => env.all.filter((q) => q.url.endsWith('/watch-pair')).at(-1),
     /** Lets seconds pass on whatever repeating 1-second timer is running. */
     wait(seconds) {
-      for (let i = 0; i < seconds; i++) env.timers.filter((t) => t.running && t.ms === 1000).forEach((t) => t.fire());
+      for (let i = 0; i < seconds; i++) {
+        env.now += 1000;
+        env.timers.filter((t) => t.running && t.ms === 1000).forEach((t) => t.fire());
+      }
     },
     armAndSend() { this.screen(); delegate.onSelect(); delegate.onSelect(); return this.alerts().at(-1); },
   };
@@ -228,6 +232,7 @@ const FAILURES = [
   ['no text service (503)', 503, { status: 'not_sent', reason: 'texting_not_set_up' }],
   ['200 with no body', 200], ['200 with text body', 200, '<html>'], ['200 with another status', 200, { ...ACCEPTED, status: 'queued' }],
   ['200 with no contact count', 200, { status: 'armed_and_sent' }], ['200 with 0 contacts', 200, { ...ACCEPTED, contacts_accepted: 0 }],
+  ['200 with the count as text', 200, { ...ACCEPTED, contacts_accepted: '2' }],
   ['201 with accepted body', 201, ACCEPTED],
 ];
 
@@ -468,6 +473,27 @@ if (process.argv.includes('--report')) {
     assert.ok(app.texts().includes('No GPS - last position'));
   });
 
+  test('says how many seconds ago the position was read from a valid fix', () => {
+    const app = loadApp();
+    app.armAndSend().reply(200, ACCEPTED);
+    app.wait(20);
+    app.screen();
+    app.set({ accuracy: 1 });
+    app.wait(40);
+    app.set({ accuracy: 0 });
+    app.wait(60);
+    app.set({ accuracy: 3 });
+    app.wait(60);
+    const ages = app.alerts().map((q) => [q.body.fix, q.body.fix_age]);
+    assert.deepEqual(ages, [[true, 0], [false, 40], [false, 100], [true, 0]]);
+  });
+
+  test('without any fix, the age is sent as unknown and not as the time since the watch started', () => {
+    const app = loadApp({ accuracy: 0 });
+    app.view.sendNow();
+    assert.deepEqual([app.alerts()[0].body.fix, app.alerts()[0].body.fix_age], [false, -1]);
+  });
+
   test('a late reply to a cancelled alert does not mark a new alert as sent', () => {
     const app = loadApp();
     const old = app.armAndSend();
@@ -494,7 +520,8 @@ if (process.argv.includes('--report')) {
     const request = loadApp().armAndSend();
     assert.equal(request.url, 'https://liftforecast.com/api/emergency-location');
     assert.equal(request.auth, 'Bearer wt_test');
-    assert.deepEqual(Object.keys(request.body).sort(), ['fix', 'lat', 'lon', 'msg', 'ts', 'type']);
+    assert.deepEqual(Object.keys(request.body).sort(), ['fix', 'fix_age', 'lat', 'lon', 'msg', 'ts', 'type']);
+    assert.deepEqual([request.body.fix, request.body.fix_age, request.body.ts], [true, 0, 123456]);
   });
 
   /** Every line on the screen, top to bottom, with "!" before red ones. */
@@ -513,11 +540,11 @@ if (process.argv.includes('--report')) {
     assert.deepEqual(lines(app), ['LOCATION SENT', HERE_NOW, 'Texted 2 of 2 contacts', 'Delivery not confirmed', 'In danger? Call 911',
       'New text every 5 min', 'BACK = stop']);
     app.delegate.onBack();
-    assert.deepEqual(lines(app), ['ALERT STOPPED', 'Telling contacts...']);
+    assert.deepEqual(lines(app), ['ALERT STOPPED', 'Telling contacts...', 'SELECT = send again']);
     app.wait(30);
     assert.deepEqual(lines(app), ['ALERT STOPPED', '!CONTACTS NOT TOLD', 'No reply in time', "Call them if you're safe", 'SELECT = try again', 'BACK = close']);
     app.delegate.onSelect();
-    assert.deepEqual(lines(app), ['ALERT STOPPED', 'Telling contacts...']);
+    assert.deepEqual(lines(app), ['ALERT STOPPED', 'Telling contacts...', 'SELECT = send again']);
     app.alerts().at(-1).reply(200, CANCELLED);
     assert.deepEqual(lines(app), ['ALERT STOPPED', 'Told 2 of 2 contacts', 'BACK = close']);
   });
@@ -681,6 +708,121 @@ if (process.argv.includes('--report')) {
     assert.ok(app.texts().includes('Told 1 of 1 contacts'));
   });
 
+  test('SELECT right after a mistaken BACK keeps the alert that is on its way', () => {
+    const app = loadApp();
+    const alert = app.armAndSend();
+    app.wait(5);
+    app.delegate.onBack();
+    app.screen();
+    app.delegate.onSelect();
+    assert.ok(app.texts().includes('SENDING...'));
+    assert.equal(app.alerts().length, 1, 'no stop and no second alert');
+    alert.reply(200, ACCEPTED);
+    assert.ok(has(app.screen(), SUCCESS_HEADLINE));
+    app.wait(60);
+    assert.equal(app.alerts().at(-1).body.type, 'KITE_EMERGENCY_UPDATE', 'and updates go on');
+
+    app.delegate.onBack();
+    app.delegate.onSelect();
+    assert.ok(has(app.screen(), SUCCESS_HEADLINE), 'an accepted alert goes back to its own screen');
+    app.wait(30);
+    assert.ok(hasRed(app.screen(), FAILURE_HEADLINE), 'and its update can still time out');
+  });
+
+  test('SELECT sends a new alert at once while the stop has no answer', () => {
+    const app = loadApp();
+    app.armAndSend().reply(200, ACCEPTED);
+    app.delegate.onBack();
+    const stop = app.alerts().at(-1);
+    app.screen();
+    app.delegate.onSelect();
+    assert.deepEqual(app.alerts().map((q) => q.body.type), ['KITE_EMERGENCY', 'KITE_EMERGENCY_CANCEL', 'KITE_EMERGENCY']);
+    assert.ok(app.texts().includes('Attempt 1'));
+    stop.reply(200, CANCELLED);
+    assert.ok(app.texts().includes('SENDING...'), 'the late answer to the stop changes nothing');
+    app.alerts().at(-1).reply(502);
+    assert.ok(app.texts().includes('Accepted 0 of 1'));
+
+    app.wait(9);
+    assert.equal(app.alerts().length, 3);
+    app.wait(1);
+    assert.equal(app.alerts().at(-1).body.type, 'KITE_EMERGENCY_UPDATE', 'repeats soon, in case the stop arrived last');
+    app.wait(59);
+    assert.equal(app.alerts().length, 4);
+    app.wait(1);
+    assert.equal(app.alerts().length, 5);
+    assert.ok(app.env.timers.filter((t) => t.running).length <= 1);
+  });
+
+  test('a late answer after closing the stop screen changes nothing', () => {
+    for (const late of [[200, CANCELLED], [502, { status: 'not_sent' }]]) {
+      const app = loadApp();
+      app.armAndSend().reply(200, ACCEPTED);
+      app.delegate.onBack();
+      app.wait(30);
+      const stop = app.alerts().at(-1);
+      app.delegate.onBack();
+      app.link().reply(200, PAIRED);
+      const before = lines(app);
+      stop.reply(...late);
+      app.set({});
+      assert.deepEqual(lines(app), before);
+      assert.equal(app.view.getState(), 0);
+      assert.equal(app.alerts().length, 2);
+    }
+  });
+
+  test('BACK never closes the app or ends the session during an alert', () => {
+    const steps = {
+      armed: (app) => { app.screen(); app.delegate.onSelect(); },
+      sending: (app) => app.armAndSend(),
+      sent: (app) => app.armAndSend().reply(200, ACCEPTED),
+      'not sent': (app) => app.armAndSend().reply(500),
+      'waiting to stop': (app) => { app.armAndSend(); app.delegate.onBack(); },
+      stopping: (app) => { app.armAndSend().reply(200, ACCEPTED); app.delegate.onBack(); },
+      'not told': (app) => { app.armAndSend().reply(200, ACCEPTED); app.delegate.onBack(); app.alerts().at(-1).reply(502); },
+      told: (app) => { app.armAndSend().reply(200, ACCEPTED); app.delegate.onBack(); app.alerts().at(-1).reply(200, CANCELLED); },
+    };
+    for (const [name, arrive] of Object.entries(steps)) {
+      for (const recording of [true, false]) {
+        const app = loadApp();
+        app.env.recording = recording;
+        arrive(app);
+        assert.equal(app.delegate.onBack(), true, name);
+        assert.deepEqual(app.env.pushed, [], name);
+      }
+    }
+  });
+
+  test('the screen redraws as soon as an answer arrives', () => {
+    const shows = (app, before, answer, after) => {
+      assert.ok(has(app.screen(), before), before);
+      answer();
+      assert.ok(has(app.screen(), after), after);
+    };
+    const app = loadApp();
+    app.armAndSend();
+    shows(app, 'SENDING...', () => app.alerts().at(-1).reply(200, ACCEPTED), SUCCESS_HEADLINE);
+    app.delegate.onBack();
+    shows(app, 'Telling contacts...', () => app.alerts().at(-1).reply(200, CANCELLED), 'Told 2 of 2 contacts');
+    const refused = loadApp();
+    refused.armAndSend();
+    shows(refused, 'SENDING...', () => refused.alerts().at(-1).reply(500), FAILURE_HEADLINE);
+    const checked = loadApp({ link: null });
+    shows(checked, 'HOLD SELECT', () => checked.link().reply(200, { ...PAIRED, reason: 'no_contacts' }), 'No emergency contacts');
+    const unpaired = pairing();
+    shows(unpaired, 'Getting a code...', () => unpaired.link().reply(200, START), 'ABCD-2345');
+  });
+
+  test('contact counts sent as text are ignored and do not crash the app', () => {
+    const app = loadApp();
+    app.armAndSend().reply(200, { ...ACCEPTED, contacts_total: '2' });
+    assert.ok(app.texts().includes('Texted 2 of 2 contacts'));
+    app.delegate.onBack();
+    app.alerts().at(-1).reply(200, { ...CANCELLED, contacts_told: '2' });
+    assert.ok(app.texts().includes('Told 0 of 2 contacts'));
+  });
+
   test('stopping an alert that never went out says nobody had been texted', () => {
     const app = loadApp();
     app.armAndSend().reply(502);
@@ -764,6 +906,8 @@ if (process.argv.includes('--report')) {
       [(app) => app.link().reply(503), "Couldn't get code (503)"],
       [(app) => app.link().reply(-104), 'No phone connection'],
       [(app) => app.link().reply(200, {}), "Couldn't get code (200)"],
+      [(app) => app.link().reply(200, { ...START, code: 12345678 }), "Couldn't get code (200)"],
+      [(app) => app.link().reply(200, { ...START, expires_in: '600' }), "Couldn't get code (200)"],
       [(app) => app.link().reply(500, START), "Couldn't get code (500)"],
       [(app) => app.wait(30), 'No reply in time'],
       [(app) => { app.link().reply(200, START); app.wait(599); assert.equal(app.view.getState(), 5); app.wait(1); }, 'Code expired'],
@@ -813,6 +957,50 @@ if (process.argv.includes('--report')) {
       assert.equal(app.view.getState(), 1, String(code));
       assert.equal(app.env.storage.alert_token, 'wt_test');
     }
+  });
+
+  test('a check that never gets an answer does not stop later checks', () => {
+    const app = loadApp({ link: { ...PAIRED, reason: 'no_contacts' } });
+    const checks = () => app.env.all.filter((q) => q.body.action === 'status').length;
+    app.screen();
+    app.delegate.onSelect();
+    assert.equal(checks(), 2);
+    const lost = app.link();
+    app.wait(29);
+    app.delegate.onSelect();
+    assert.equal(checks(), 2, 'gives it 30 seconds');
+    app.wait(1);
+    app.delegate.onSelect();
+    assert.equal(checks(), 3);
+    app.link().reply(200, PAIRED);
+    lost.reply(200, { ...PAIRED, reason: 'no_contacts' });
+    app.screen();
+    app.delegate.onSelect();
+    assert.equal(app.view.getState(), 1, 'the older answer does not override the newer one');
+  });
+
+  test('a lost check does not stop a code from pairing', () => {
+    const app = pairing();
+    app.link().reply(200, START);
+    app.wait(5);
+    app.wait(30);
+    assert.equal(app.env.all.filter((q) => q.body.action === 'status').length, 2);
+    app.link().reply(200, PAIRED);
+    app.wait(1);
+    assert.equal(app.env.storage.alert_token, 'wt_new');
+  });
+
+  test('a code that takes a few seconds to arrive still works', () => {
+    const app = pairing();
+    app.wait(8);
+    assert.ok(app.texts().includes('Getting a code...'));
+    assert.equal(app.env.all.length, 1, 'nothing to ask about yet');
+    app.link().reply(200, START);
+    assert.ok(app.texts().includes('ABCD-2345'));
+    app.wait(5);
+    app.link().reply(200, PAIRED);
+    app.wait(1);
+    assert.ok(app.texts().includes('HOLD SELECT'));
   });
 
   test('closing the pairing screen drops a code still on its way', () => {

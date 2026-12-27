@@ -39,6 +39,7 @@ class EmergencyView extends WatchUi.View {
     hidden const API_URL = "https://liftforecast.com/api/emergency-location";
     hidden const REPEAT_SECONDS = 60;  // re-send while active
     hidden const REPLY_SECONDS = 30;
+    hidden const RESUME_REPEAT_SECONDS = 10;
 
     // States
     hidden const ST_IDLE     = 0;
@@ -64,11 +65,13 @@ class EmergencyView extends WatchUi.View {
     hidden var _attemptId as Lang.Number = 0;  // never reused, unlike _sendCount
     hidden var _failReason as Lang.String = "";
     hidden var _hasFix as Lang.Boolean = false;
+    hidden var _fixAt as Lang.Number or Null = null;  // System.getTimer() at the last valid fix
     hidden var _armRefused as Lang.Boolean = false;
     hidden var _link as WatchLink;
     hidden var _contactsAccepted as Lang.Number = 0;
     hidden var _contactsTotal as Lang.Number = 0;
     hidden var _stopSent as Lang.Boolean = false;
+    hidden var _stoppedFrom as Lang.Number = 0;  // state to go back to if the rider changes their mind
     hidden var _stopFailed as Lang.Boolean = false;
 
     function initialize() {
@@ -121,6 +124,7 @@ class EmergencyView extends WatchUi.View {
             _lastLat = deg[0].toFloat();
             _lastLon = deg[1].toFloat();
             _hasFix = true;
+            _fixAt = System.getTimer();
         }
     }
 
@@ -363,6 +367,8 @@ class EmergencyView extends WatchUi.View {
         if (_state == ST_STOPPING) {
             dc.drawText(cx, H * 45 / 100, Graphics.FONT_XTINY,
                 "Telling contacts...", Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(cx, H * 74 / 100, Graphics.FONT_XTINY,
+                "SELECT = send again", Graphics.TEXT_JUSTIFY_CENTER);
             return;
         }
 
@@ -392,6 +398,8 @@ class EmergencyView extends WatchUi.View {
             armAlert();
         } else if (_state == ST_ARMED) {
             sendNow();
+        } else if (_state == ST_STOPPING) {
+            _resumeAlert();
         } else if (_state == ST_STOPPED && _stopFailed) {
             _tellContactsStopped();
         }
@@ -471,6 +479,8 @@ class EmergencyView extends WatchUi.View {
             "lat"  => _lastLat,
             "lon"  => _lastLon,
             "fix"  => _hasFix,
+            // Whole seconds. -1 = unknown, so the text says the position may be old.
+            "fix_age" => _fixAt != null ? (System.getTimer() - _fixAt) / 1000 : -1,
             "ts"   => System.getTimer(),
             "type" => type,
             "msg"  => msg
@@ -488,9 +498,27 @@ class EmergencyView extends WatchUi.View {
     //! after "stopped".
     hidden function _stopAlert() as Void {
         _repeatIn = 0;
+        _stoppedFrom = _state;
         _state = ST_STOPPING;
         _stopSent = false;
         if (_replyIn == 0) { _tellContactsStopped(); }
+        WatchUi.requestUpdate();
+    }
+
+    //! For a rider who pressed BACK by mistake, without waiting for an answer.
+    hidden function _resumeAlert() as Void {
+        if (!_stopSent) {
+            // Contacts weren't told, so the alert still on its way stands.
+            _state = _stoppedFrom;
+            _repeatIn = REPEAT_SECONDS;
+        } else {
+            _sendCount = 0;
+            _acceptedCount = 0;
+            sendNow();
+            // "Stopped" could reach the server after this alert. If it does, the
+            // next update texts contacts again, so don't wait the full minute.
+            _repeatIn = RESUME_REPEAT_SECONDS;
+        }
         WatchUi.requestUpdate();
     }
 
@@ -546,8 +574,8 @@ class EmergencyView extends WatchUi.View {
     }
 
     hidden function _readContacts(data as Lang.Object or Null, name as Lang.String) as Void {
-        var reached = EmergencyStatus.field(data, name) as Lang.Number or Null;
-        var total = EmergencyStatus.field(data, "contacts_total") as Lang.Number or Null;
+        var reached = EmergencyStatus.number(data, name);
+        var total = EmergencyStatus.number(data, "contacts_total");
         _contactsAccepted = reached != null ? reached : 0;
         _contactsTotal = total != null ? total : _contactsAccepted;
     }
