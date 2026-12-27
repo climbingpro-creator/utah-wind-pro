@@ -7,7 +7,7 @@
  * Evaluators (all gate by time-of-day to avoid spam):
  *   - Hatch emergence: predictHatch likelihood > 70% at a favorite location
  *   - Pressure drop: gradient < -1.0 mb → feeding activity alert
- *   - Glass conditions: current reading of wind < 4 mph + gust < 6 at a favorite lake
+ *   - Glass conditions: current reading of wind < 4 mph + gust < 6 from a station within 15 miles
  *   - Morning briefing: 6-7 AM MST, score all favorites, push top 3
  *   - Weekend report: Friday 5-6 PM MST, rank all waters for Sat/Sun
  *   - Stocking alert: recently stocked favorite location
@@ -781,7 +781,7 @@ async function fetchConditions(locId, nwsData, mstHour) {
       if (raw) {
         const cached = JSON.parse(raw);
         if (cached?.observations?.[locId]?.length) {
-          reading = currentReading(cached.observations[locId], getLakeConfig(locId)?.primary);
+          reading = currentReading(cached.observations[locId], locId);
           liveSensors = cached.observations[locId].map(s => ({
             id: s.stationId,
             speed: s.windSpeed ?? 0,
@@ -878,7 +878,7 @@ async function fetchConditions(locId, nwsData, mstHour) {
         if (udotIds.length && process.env.UDOT_API_KEY) {
           try { results.push(...await fetchUdotLatest(udotIds, process.env.UDOT_API_KEY)); } catch { /* skip */ }
         }
-        reading ??= currentReadingFromLive(results, config.primary);
+        reading ??= currentReadingFromLive(results, locId);
         const primary = results[0];
         if (primary) {
           const obs = primary.OBSERVATIONS || primary;

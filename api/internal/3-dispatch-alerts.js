@@ -181,7 +181,7 @@ function extractConditionsFromCached(stationData, lakeId) {
     gust: primary.windGust ?? 0,
     dir: primary.windDirection ?? 0,
     temp: primary.temperature ?? null,
-    reading: currentReading(stationData, config?.primary),
+    reading: currentReading(stationData, lakeId),
   };
 }
 
@@ -236,7 +236,7 @@ async function fetchConditionsLive(lakeId) {
     gust: obs.wind_gust_value_1?.value ?? 0,
     dir: obs.wind_direction_value_1?.value ?? 0,
     temp: obs.air_temp_value_1?.value ?? null,
-    reading: currentReadingFromLive(allResults, config.primary),
+    reading: currentReadingFromLive(allResults, lakeId),
   };
 }
 

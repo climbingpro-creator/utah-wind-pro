@@ -179,7 +179,7 @@ async function fetchConditions(lakeId) {
     gust: obs.wind_gust_value_1?.value ?? 0,
     dir: obs.wind_direction_value_1?.value ?? 0,
     temp: obs.air_temp_value_1?.value ?? null,
-    reading: currentReadingFromLive(allResults, config.primary),
+    reading: currentReadingFromLive(allResults, lakeId),
   };
 }
 

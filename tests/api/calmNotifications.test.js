@@ -35,6 +35,7 @@ const { default: ingest } = await import('../../api/cron/1-ingest.js');
 const { default: fishingAlerts } = await import('../../api/internal/5-fishing-alerts.js');
 const { fetchUdotLatest } = await import('../../api/lib/udotAdapter.js');
 const { getLakeConfig } = await import('../../api/lib/stations.js');
+const { default: nwsPositions } = await import('./fixtures/nws-station-positions-2026-12-27.json');
 
 const NOW = new Date('2026-12-26T19:00:00Z');
 const OWN = 'KPVU'; // configured station for utah-lake
@@ -94,7 +95,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function calmPushes(handler, { lake = 'utah-lake', snapshot, live, nws } = {}) {
+async function calmPushes(handler, { lake = 'utah-lake', snapshot, live, nws, alerts } = {}) {
   if (snapshot) {
     redis['obs:index'] = ['obs:latest'];
     redis['obs:latest'] = JSON.stringify({ timestamp: minutesAgo(1), stations: snapshot, observations: { [lake]: snapshot } });
@@ -103,7 +104,7 @@ async function calmPushes(handler, { lake = 'utah-lake', snapshot, live, nws } =
   liveStations = live ?? {};
   mocks.tables = {
     push_subscriptions: [{ user_id: 'u1', endpoint: 'https://push.test/u1', p256dh: 'k', auth_key: 'k' }],
-    user_preferences: [{ user_id: 'u1', default_lake: lake, alerts: { glassNotify: true, fishingAlerts: { enabled: true } } }],
+    user_preferences: [{ user_id: 'u1', default_lake: lake, alerts: { glassNotify: true, fishingAlerts: { enabled: true }, ...alerts } }],
     subscriptions: [{ user_id: 'u1', tier: 'pro', status: 'active' }],
     favorite_locations: [{ user_id: 'u1', location_id: lake, notify: true }],
   };
@@ -169,6 +170,49 @@ describe.each([
     const pushes = await calmPushes(handler, { live: { [OWN]: reading() } });
     expect(pushes).toHaveLength(1);
     expect(pushes[0].body).toContain('1 mph');
+  });
+});
+
+describe("lakes whose own station is too far away, or can't be placed", () => {
+  // Over 15 miles, measured from the positions NWS and UDOT publish.
+  const tooFar = [
+    'fish-lake', 'otter-creek', 'piute', 'minersville', 'panguitch', 'starvation', 'green-a', 'green-b', 'green-c',
+    'rush-lake', 'grantsville', 'stockton-bar', 'echo', 'rockport', 'east-canyon', 'scofield', 'yuba',
+  ];
+  const unknown = ['weber-upper', 'weber-middle', 'weber-lower', 'deer-creek', 'utah-lake-zigzag', 'utah-lake-mm19', 'flaming-gorge'];
+  const nearest = ['quail-creek', 'hyrum', 'red-fleet', 'provo-lower', 'jordanelle', 'lake-powell', 'steinaker', 'utah-lake-sandy'];
+  const handlers = [['stage 3 alerts', dispatchAlerts], ['push-check', pushCheck], ['fishing alerts', fishingAlerts]];
+  const own = (lake, over) => reading({ stationId: getLakeConfig(lake).primary, ...over });
+  // Only airports can be served live here; UDOT, Tempest and Synoptic stations need a key.
+  const live = (lake, over) => ({ [getLakeConfig(lake).primary]: own(lake, over) });
+  const airport = (lake) => /^K/.test(getLakeConfig(lake).primary) && nwsPositions.stations[getLakeConfig(lake).primary];
+
+  describe.each(handlers.filter(([, handler]) => handler !== pushCheck))('%s from the stored snapshot', (_name, handler) => {
+    it.each([...tooFar, ...unknown])('sends no calm-water push for %s', async (lake) => {
+      expect(await calmPushes(handler, { lake, snapshot: [own(lake)] })).toEqual([]);
+    });
+    it.each(nearest)('still sends one for %s', async (lake) => {
+      expect(await calmPushes(handler, { lake, snapshot: [own(lake)] })).toHaveLength(1);
+    });
+  });
+
+  describe.each(handlers)('%s from a live fetch', (_name, handler) => {
+    it.each([...tooFar, ...unknown].filter(airport))('sends no calm-water push for %s', async (lake) => {
+      expect(await calmPushes(handler, { lake, live: live(lake) })).toEqual([]);
+    });
+    it.each(nearest)('still sends one for %s', async (lake) => {
+      expect(await calmPushes(handler, { lake, live: live(lake) })).toHaveLength(1);
+    });
+  });
+
+  describe.each([['stage 3 alerts', dispatchAlerts, 'snapshot'], ['stage 3 alerts', dispatchAlerts, 'live'], ['push-check', pushCheck, 'live']])('%s, %s', (_name, handler, from) => {
+    it.each([...tooFar, ...unknown].filter((lake) => from === 'snapshot' || airport(lake)))('still sends windy and severe alerts for %s', async (lake) => {
+      const wind = { windSpeed: 45, windGust: 45 };
+      const setUp = from === 'snapshot' ? { snapshot: [own(lake, wind)] } : { live: live(lake, wind) };
+      const alerts = { glassNotify: true, windThreshold: 10, severeNotify: true };
+      await calmPushes(handler, { lake, alerts, ...setUp });
+      expect(mocks.pushes.map((p) => p.tag)).toEqual(['wind-threshold', 'severe-weather']);
+    });
   });
 });
 
@@ -283,11 +327,11 @@ describe('readings that arrive with no time', () => {
         LastUpdated: time ? new Date(time).getTime() / 1000 : null,
       }];
     }],
-    Synoptic: ['utah-lake-zigzag', (mph, time) => {
+    Synoptic: ['utah-lake-vineyard', (mph, time) => {
       process.env.SYNOPTIC_TOKEN = 'test';
       const wind = { value: mph, ...observed(time) };
       otherSources = (url) => url.includes('synopticdata.com')
-        && { STATION: [{ STID: 'UID28', OBSERVATIONS: { wind_speed_value_1: wind, wind_gust_value_1: wind } }] };
+        && { STATION: [{ STID: 'AMFKM', OBSERVATIONS: { wind_speed_value_1: wind, wind_gust_value_1: wind } }] };
     }],
     Tempest: ['deer-creek', (mph, time) => {
       otherSources = (url) => url.includes('/station/114523')
@@ -317,8 +361,10 @@ describe('readings that arrive with no time', () => {
     it('still send windy and severe alerts', async () => {
       expect(await pushesAfterIngest(source, 45, undefined)).toEqual(['wind-threshold', 'severe-weather']);
     });
-    it('send the calm-water push once they have a time', async () => {
-      expect(await pushesAfterIngest(source, 1, minutesAgo(10))).toEqual(['glass-conditions']);
+    // Deer Creek's Tempest station isn't listed by NWS or UDOT, so its distance is unknown.
+    const expected = source === 'Tempest' ? [] : ['glass-conditions'];
+    it(`${expected.length ? 'send' : 'send no'} calm-water push once they have a time`, async () => {
+      expect(await pushesAfterIngest(source, 1, minutesAgo(10))).toEqual(expected);
     });
   });
 });

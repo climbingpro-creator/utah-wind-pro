@@ -2,9 +2,13 @@
  * What counts as a current reading, for messages that send people onto the water.
  *
  * "Flat water right now" is only true if the lake's own station measured it
- * recently. A missing reading, another lake's station, an estimate from a
- * neighboring station, a forecast or a model value is not evidence of calm.
+ * recently and is close enough to speak for it. A missing reading, another
+ * lake's station, an estimate from a neighboring station, a forecast or a model
+ * value is not evidence of calm.
  */
+
+import { getLakeConfig } from './stations.js';
+import { isOwnStationNearby } from './stationDistance.js';
 
 // Airport stations usually report hourly, so a shorter limit would drop good
 // readings. A longer one could describe water from before the wind arrived.
@@ -22,11 +26,12 @@ const GLASS_MAX_GUST = 6;
 
 /**
  * @param {Array} stations  readings in the obs snapshot format written by 1-ingest
- * @param {string} stationId  the lake's own station (config.primary)
- * @returns {{speed: number, gust: number|null}|null} null when nothing current was measured
+ * @param {string} lakeId  read from the lake's own station (config.primary)
+ * @returns {{speed: number, gust: number|null}|null} null when nothing current was measured nearby
  */
-export function currentReading(stations, stationId, now = Date.now()) {
-  if (!stationId) return null;
+export function currentReading(stations, lakeId, now = Date.now()) {
+  if (!isOwnStationNearby(lakeId)) return null;
+  const stationId = getLakeConfig(lakeId).primary;
   const s = stations?.find(r => r.stationId === stationId);
   if (!s || !Number.isFinite(s.windSpeed) || s.windSpeed < 0) return null;
   if (!MEASURED_SOURCES.has(s.source)) return null;
@@ -38,7 +43,7 @@ export function currentReading(stations, stationId, now = Date.now()) {
 }
 
 /** Same check for stations straight from the NWS, UDOT and Synoptic fetchers. */
-export function currentReadingFromLive(stations, stationId, now = Date.now()) {
+export function currentReadingFromLive(stations, lakeId, now = Date.now()) {
   return currentReading((stations || []).map(s => {
     const speed = s.OBSERVATIONS?.wind_speed_value_1;
     return {
@@ -48,7 +53,7 @@ export function currentReadingFromLive(stations, stationId, now = Date.now()) {
       observedAt: speed?.date_time ?? s.OBSERVATIONS?.date_time,
       source: s._source || 'synoptic',
     };
-  }), stationId, now);
+  }), lakeId, now);
 }
 
 /** A missing gust is allowed: NWS leaves it blank when the wind is not gusty. */
