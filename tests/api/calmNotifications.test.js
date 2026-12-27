@@ -1,0 +1,187 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => {
+  Object.assign(process.env, {
+    VAPID_PUBLIC_KEY: 'test', VAPID_PRIVATE_KEY: 'test',
+    INTERNAL_API_KEY: 'internal', CRON_SECRET: 'cron',
+    UPSTASH_REDIS_REST_URL: 'http://redis.test', UPSTASH_REDIS_REST_TOKEN: 'test',
+  });
+  for (const key of ['UDOT_API_KEY', 'SYNOPTIC_TOKEN', 'QSTASH_TOKEN', 'QSTASH_CURRENT_SIGNING_KEY', 'QSTASH_NEXT_SIGNING_KEY', 'RESEND_API_KEY', 'RESEND_KEY']) {
+    delete process.env[key];
+  }
+  return { pushes: [], tables: {} };
+});
+
+vi.mock('web-push', () => ({
+  default: {
+    setVapidDetails() {},
+    async sendNotification(_sub, payload) { mocks.pushes.push(JSON.parse(payload)); },
+  },
+}));
+
+vi.mock('../../api/lib/supabase.js', () => {
+  const query = (table) => new Proxy({}, {
+    get: (_, key) => key === 'then'
+      ? (resolve) => resolve({ data: mocks.tables[table] ?? [], error: null })
+      : () => query(table),
+  });
+  return { getSupabase: () => ({ from: query, auth: { admin: { listUsers: async () => ({ data: { users: [] } }) } } }) };
+});
+
+const { default: dispatchAlerts } = await import('../../api/internal/3-dispatch-alerts.js');
+const { default: pushCheck } = await import('../../api/cron/push-check.js');
+const { default: fishingAlerts } = await import('../../api/internal/5-fishing-alerts.js');
+const { fetchUdotLatest } = await import('../../api/lib/udotAdapter.js');
+
+const NOW = new Date('2026-12-26T19:00:00Z');
+const OWN = 'KPVU'; // configured station for utah-lake
+const OTHER = 'KSLC';
+const minutesAgo = (m) => new Date(NOW.getTime() - m * 60_000).toISOString();
+
+const reading = (over = {}) => ({
+  stationId: OWN, windSpeed: 1, windGust: null, windDirection: 180,
+  temperature: 45, observedAt: minutesAgo(10), source: 'nws', ...over,
+});
+const forecast = (speed) => ({
+  fetchedAt: minutesAgo(5),
+  grids: { 'utah-lake': { hourly: Array.from({ length: 24 }, (_, h) => ({ localHour: h, speed, dirDeg: 180, temp: 45, text: 'Sunny' })), sevenDay: [] } },
+});
+
+let redis;
+let liveStations;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  mocks.pushes.length = 0;
+  redis = {};
+  liveStations = {};
+  vi.stubGlobal('fetch', async (url, init = {}) => {
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    if (String(url).startsWith('http://redis.test')) {
+      const [command, key] = JSON.parse(init.body);
+      return json({ result: command === 'LRANGE' ? redis[key] ?? [] : redis[key] ?? null });
+    }
+    const station = String(url).match(/stations\/(\w+)\/observations\/latest/)?.[1];
+    if (station && liveStations[station]) {
+      const { windSpeed, windGust, observedAt } = liveStations[station];
+      const kmh = (mph) => ({ value: mph == null ? null : mph / 0.621371 });
+      return json({ properties: { timestamp: observedAt, windSpeed: kmh(windSpeed), windGust: kmh(windGust), windDirection: { value: 180 }, temperature: { value: 7 } } });
+    }
+    throw new Error('offline');
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function calmPushes(handler, { lake = 'utah-lake', snapshot, live, nws } = {}) {
+  if (snapshot) {
+    redis['obs:index'] = ['obs:latest'];
+    redis['obs:latest'] = JSON.stringify({ timestamp: minutesAgo(1), stations: snapshot, observations: { [lake]: snapshot } });
+  }
+  if (nws) redis['nws:forecasts'] = JSON.stringify(nws);
+  liveStations = live ?? {};
+  mocks.tables = {
+    push_subscriptions: [{ user_id: 'u1', endpoint: 'https://push.test/u1', p256dh: 'k', auth_key: 'k' }],
+    user_preferences: [{ user_id: 'u1', default_lake: lake, alerts: { glassNotify: true, fishingAlerts: { enabled: true } } }],
+    subscriptions: [{ user_id: 'u1', tier: 'pro', status: 'active' }],
+    favorite_locations: [{ user_id: 'u1', location_id: lake, notify: true }],
+  };
+  const res = { setHeader() {}, end() { return res; }, status(code) { res.code = code; return res; }, json(body) { res.body = body; return res; } };
+  const method = handler === pushCheck ? 'GET' : 'POST';
+  await handler({ method, headers: { 'x-internal-key': 'internal', authorization: 'Bearer cron' }, body: {} }, res);
+  expect(res.code).toBe(200);
+  return mocks.pushes.filter((p) => /glass|flat water/i.test(`${p.title} ${p.body}`));
+}
+
+const notCurrent = [
+  ['null wind speed', [reading({ windSpeed: null })]],
+  ['reading 61 minutes old', [reading({ observedAt: minutesAgo(61) })]],
+  ['reading with no time', [reading({ observedAt: null })]],
+  ['reading dated in the future', [reading({ observedAt: minutesAgo(-120) })]],
+  ['weather-model value stored under the station ID', [reading({ source: 'open-meteo' })]],
+  ["lake's own station missing, another one calm", [reading({ stationId: OTHER })]],
+];
+const calmNow = [
+  ['1 mph with no gust reported', [reading()]],
+  ['1 mph with a 3 mph gust', [reading({ windGust: 3 })]],
+  ['exactly 0 mph', [reading({ windSpeed: 0 })]],
+  ['reading 60 minutes old', [reading({ observedAt: minutesAgo(60) })]],
+  ['reading translated from a nearby station', [reading({ source: 'translated', _originalSource: 'wu-pws' })]],
+];
+const notCalm = [
+  ['12 mph', [reading({ windSpeed: 12, windGust: 18 })]],
+  ['2 mph gusting 9', [reading({ windSpeed: 2, windGust: 9 })]],
+];
+
+describe.each([
+  ['stage 3 alerts', dispatchAlerts],
+  ['fishing alerts', fishingAlerts],
+])('%s from the stored snapshot', (_name, handler) => {
+  it.each(notCurrent)('sends no calm-water push: %s', async (_case, snapshot) => {
+    expect(await calmPushes(handler, { snapshot })).toEqual([]);
+  });
+  it.each(calmNow)('still sends the calm-water push: %s', async (_case, snapshot) => {
+    expect(await calmPushes(handler, { snapshot })).toHaveLength(1);
+  });
+  it.each(notCalm)('sends no calm-water push: %s', async (_case, snapshot) => {
+    expect(await calmPushes(handler, { snapshot })).toEqual([]);
+  });
+});
+
+describe.each([
+  ['stage 3 alerts', dispatchAlerts],
+  ['push-check', pushCheck],
+  ['fishing alerts', fishingAlerts],
+])('%s from a live fetch', (_name, handler) => {
+  it.each([
+    ['null wind speed', { [OWN]: reading({ windSpeed: null }) }],
+    ['stale reading', { [OWN]: reading({ observedAt: minutesAgo(61) }) }],
+    ['only another station answers', { [OTHER]: reading() }],
+    ['every source down', {}],
+  ])('sends no calm-water push: %s', async (_case, live) => {
+    expect(await calmPushes(handler, { live })).toEqual([]);
+  });
+  it('still sends the calm-water push for a current calm reading', async () => {
+    const pushes = await calmPushes(handler, { live: { [OWN]: reading() } });
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].body).toContain('1 mph');
+  });
+});
+
+describe('fishing alerts without a measured reading', () => {
+  it('does not treat a calm forecast as flat water right now', async () => {
+    expect(await calmPushes(fishingAlerts, { nws: forecast(3) })).toEqual([]);
+  });
+  it('sends nothing for a water with no station', async () => {
+    expect(await calmPushes(fishingAlerts, { lake: 'gunlock', nws: forecast(3) })).toEqual([]);
+  });
+  it("uses the lake's own windy station, not a calm one listed first", async () => {
+    const snapshot = [reading({ stationId: OTHER }), reading({ windSpeed: 18, windGust: 24 })];
+    expect(await calmPushes(fishingAlerts, { snapshot })).toEqual([]);
+  });
+});
+
+describe('UDOT wind values', () => {
+  it.each([
+    [0, 0],
+    ['0', 0],
+    [3.5, 3.5],
+    [null, null],
+    ['', null],
+    ['N/A', null],
+  ])('reads %j as %j', async (raw, expected) => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify([
+      { StationName: 'US-40 @ Daniels', LastUpdated: NOW.getTime() / 1000, WindSpeedAvg: raw, WindSpeedGust: raw },
+    ])));
+    const [station] = await fetchUdotLatest(['UTCOP'], `key-${JSON.stringify(raw)}`);
+    expect(station.OBSERVATIONS.wind_speed_value_1.value).toBe(expected);
+    expect(station.OBSERVATIONS.wind_gust_value_1.value).toBe(expected);
+  });
+});

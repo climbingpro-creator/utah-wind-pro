@@ -63,14 +63,20 @@ function matchUdotStation(udotStation, synopticId) {
   return patterns.some(p => name.includes(p));
 }
 
+// A numeric 0 is a real calm reading, not a missing one.
+function windValue(raw) {
+  const mph = parseFloat(raw);
+  return Number.isFinite(mph) ? mph : null;
+}
+
 function convertUdotToSynoptic(udotStation, synopticId) {
   const now = udotStation.LastUpdated
     ? new Date(udotStation.LastUpdated * 1000).toISOString()
     : new Date().toISOString();
 
   const windDir = COMPASS_TO_DEG[udotStation.WindDirection] ?? null;
-  const windSpeed = udotStation.WindSpeedAvg ? parseFloat(udotStation.WindSpeedAvg) : null;
-  const windGust = udotStation.WindSpeedGust ? parseFloat(udotStation.WindSpeedGust) : null;
+  const windSpeed = windValue(udotStation.WindSpeedAvg);
+  const windGust = windValue(udotStation.WindSpeedGust);
   const airTemp = udotStation.AirTemperature ? parseFloat(udotStation.AirTemperature) : null;
   const humidity = udotStation.RelativeHumidity ? parseFloat(udotStation.RelativeHumidity) : null;
 
