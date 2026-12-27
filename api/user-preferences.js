@@ -17,7 +17,7 @@
  */
 import { verifyAuth, getSupabase } from './lib/supabase.js';
 import {
-  DEFAULT_ALERTS, onlyConsent, readPreferences, toUsPhone, withoutConsent,
+  DEFAULT_ALERTS, onlyConsent, toUsPhone, updatePreferences, withoutConsent,
 } from './lib/smsConsent.js';
 
 function detectAppFromOrigin(req) {
@@ -104,40 +104,28 @@ async function getUserTier(supabase, userId, app = 'wind') {
 async function savePreferences(req, res, userId) {
   const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
 
-  // Whitelist allowed fields
-  const allowed = ['default_lake', 'activities', 'units'];
-  const update = { user_id: userId, updated_at: new Date().toISOString() };
-  for (const key of allowed) {
-    if (body[key] !== undefined) update[key] = body[key];
-  }
+  const phone = toUsPhone(body.phone);
+  if (body.phone && !phone) return res.status(400).json({ error: 'Valid US phone number required' });
 
-  const supabase = getSupabase();
+  const saved = await updatePreferences(getSupabase(), userId, (row) => {
+    const update = {};
+    for (const key of ['default_lake', 'activities', 'units']) {
+      if (body[key] !== undefined) update[key] = body[key];
+    }
 
-  if (body.alerts !== undefined || body.phone !== undefined) {
-    const phone = toUsPhone(body.phone);
-    if (body.phone && !phone) return res.status(400).json({ error: 'Valid US phone number required' });
+    if (body.alerts !== undefined || body.phone !== undefined) {
+      const stored = row?.alerts || DEFAULT_ALERTS;
+      const phoneChanged = body.phone !== undefined && phone !== (row?.phone ?? null);
+      if (phoneChanged) update.phone = phone;
 
-    const row = await readPreferences(supabase, userId);
-    const stored = row?.alerts || DEFAULT_ALERTS;
-    const phoneChanged = body.phone !== undefined && phone !== (row?.phone ?? null);
-    if (phoneChanged) update.phone = phone;
+      update.alerts = {
+        ...withoutConsent(stored),
+        ...withoutConsent(body.alerts),
+        ...(phoneChanged ? {} : onlyConsent(stored)),
+      };
+    }
+    return update;
+  });
 
-    update.alerts = {
-      ...withoutConsent(stored),
-      ...withoutConsent(body.alerts),
-      ...(phoneChanged ? {} : onlyConsent(stored)),
-    };
-  }
-
-  const { data, error } = await supabase
-    .from('user_preferences')
-    .upsert(update, { onConflict: 'user_id' })
-    .select()
-    .single();
-
-  if (error) {
-    return res.status(500).json({ error: error.message });
-  }
-
-  return res.status(200).json({ ...data, alerts: withoutConsent(data.alerts) });
+  return res.status(200).json({ ...saved, alerts: withoutConsent(saved.alerts) });
 }

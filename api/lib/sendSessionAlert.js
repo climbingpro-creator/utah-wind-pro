@@ -22,12 +22,14 @@ if (VAPID_PUBLIC && VAPID_PRIVATE) {
  * @param {object}  [opts.pushSub]  - Web push subscription JSON
  * @param {string}  opts.spotName   - Human-readable spot name
  * @param {string}  opts.message    - Pre-formatted alert body
- * @returns {Promise<{ method: 'sms'|'push'|'none', success: boolean }>}
+ * @returns {Promise<{ method: 'sms'|'push'|'none', success: boolean, reason?: string }>} `reason` is why the text failed
  */
 export async function sendSessionAlert({ phone, pushSub, spotName, message }) {
+  let reason;
   if (phone) {
     const result = await trySms(phone, `${message} Reply STOP to opt out.`);
     if (result.success) return result;
+    reason = result.reason;
   }
 
   if (pushSub) {
@@ -35,7 +37,7 @@ export async function sendSessionAlert({ phone, pushSub, spotName, message }) {
     if (result.success) return result;
   }
 
-  return { method: 'none', success: false };
+  return { method: 'none', success: false, reason };
 }
 
 /**
@@ -48,6 +50,7 @@ export function formatAlertMessage({ peakSpeed, discipline, spotName, dayLabel, 
 // ── SMS via Twilio REST ──────────────────────────────────────
 
 const TWILIO_OPTED_OUT = 21610;
+const TEXT_TIMEOUT_MS = 8000;
 
 export function isSmsConfigured() {
   return !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER);
@@ -75,6 +78,7 @@ export async function trySms(phone, body) {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body: new URLSearchParams({ To: phone, From: from, Body: body }),
+        signal: AbortSignal.timeout(TEXT_TIMEOUT_MS),
       },
     );
 
@@ -90,7 +94,7 @@ export async function trySms(phone, body) {
     return { method: 'sms', success: true };
   } catch (err) {
     console.error('[sendSessionAlert] SMS error:', err.message);
-    return { method: 'sms', success: false, reason: 'sms-failed' };
+    return { method: 'sms', success: false, reason: err.name === 'TimeoutError' ? 'timeout' : 'sms-failed' };
   }
 }
 

@@ -7,12 +7,11 @@
  */
 import { createHmac } from 'node:crypto';
 import { isIPv6 } from 'node:net';
-import { Redis } from '@upstash/redis';
+import { strictRedis } from './codeTries.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
-const REDIS_TIMEOUT_MS = 3000;
 
 /**
  * Per phone and per IP count every purpose together, so one phone can't be
@@ -79,17 +78,6 @@ end
 return { blocking, wait }
 `;
 
-let redis = null;
-
-function getRedis() {
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) throw new Error('Redis is not configured');
-  // No retries: a retry could count one request twice.
-  redis ||= new Redis({ url, token, retry: false, enableAutoPipelining: false, signal: () => AbortSignal.timeout(REDIS_TIMEOUT_MS) });
-  return redis;
-}
-
 /**
  * Take a place for one code text. A place stays used even if the send fails,
  * because a text can go out without us hearing back.
@@ -105,7 +93,7 @@ function getRedis() {
 export async function reserveCodeText(request) {
   const rules = rulesFor(request);
   try {
-    const reply = await getRedis().eval(
+    const reply = await strictRedis().eval(
       RESERVE,
       rules.flatMap(keysFor),
       rules.flatMap(({ max, windowMs }) => [String(max), String(windowMs)]),

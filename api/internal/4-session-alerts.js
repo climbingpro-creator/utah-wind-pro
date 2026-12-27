@@ -22,6 +22,7 @@ import { confirmedPhone, inQuietHours } from '../lib/smsConsent.js';
 import { LAKE_TO_GRID } from '../lib/nwsForecast.js';
 
 const ANTI_SPAM_HOURS = 6;
+const MAX_HUNG_TEXTS = 3; // then push only, so a Twilio outage can't use up this run's 60 seconds
 const PEAK_UPGRADE_THRESHOLD = 5; // mph — re-notify if peak jumps by this much
 
 export default async function handler(req, res) {
@@ -95,9 +96,11 @@ export default async function handler(req, res) {
 
     const phoneByUser = {};
     const heldUsers = new Set();
-    for (const p of prefsResult.data || []) {
-      phoneByUser[p.user_id] = confirmedPhone(p);
-      if (p.alerts?.paused === true || inQuietHours(p.alerts)) heldUsers.add(p.user_id);
+    const prefsByUser = new Map(prefsResult.data.map(p => [p.user_id, p]));
+    for (const userId of proUsers) {
+      const p = prefsByUser.get(userId); // missing until they save a setting: default quiet hours apply
+      phoneByUser[userId] = confirmedPhone(p);
+      if (p?.alerts?.paused === true || inQuietHours(p?.alerts)) heldUsers.add(userId);
     }
 
     const pushByUser = {};
@@ -112,6 +115,7 @@ export default async function handler(req, res) {
     // 4. Evaluate each alert
     let sent = 0;
     let skipped = 0;
+    let hungTexts = 0;
 
     for (const alert of proAlerts) {
       if (heldUsers.has(alert.user_id)) { skipped++; continue; }
@@ -151,9 +155,10 @@ export default async function handler(req, res) {
 
       let dispatched = false;
 
-      if (phone) {
+      if (phone && hungTexts < MAX_HUNG_TEXTS) {
         const result = await sendSessionAlert({ phone, spotName, message });
         if (result.success) dispatched = true;
+        if (result.reason === 'timeout') hungTexts++;
       }
 
       if (!dispatched && pushSubs.length > 0) {

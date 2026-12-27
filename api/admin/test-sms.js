@@ -65,7 +65,7 @@ export default async function handler(req, res) {
 
       const { data: verifiedRows } = await supabase
         .from('user_preferences')
-        .select('alerts, phone')
+        .select('user_id, alerts, phone')
         .not('phone', 'is', null);
       diagnostics.smsOptedIn = (verifiedRows || []).filter(confirmedPhone).length;
     } catch (err) {

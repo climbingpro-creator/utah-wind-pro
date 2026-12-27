@@ -59,11 +59,12 @@ const open = async () => {
 const text = () => container.textContent.replace(/\s+/g, ' ');
 const button = (name) => [...container.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || b.textContent).includes(name));
 const click = async (el) => { await act(async () => el.click()); await settle(); };
-const enterPhone = () => act(async () => {
-  const input = container.querySelector('input[type=tel]');
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '8015550100');
+const type = (selector, value) => act(async () => {
+  const input = container.querySelector(selector);
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 });
+const enterPhone = () => type('input[type=tel]', '8015550100');
 const tickConsent = async () => {
   const box = container.querySelector('input[type=checkbox]');
   if (box) await click(box);
@@ -107,6 +108,19 @@ describe('sign-up form', () => {
   });
 
   it.each([
+    ['codes cannot be checked', [503, { reason: 'tries-unavailable', error: "We can't check codes right now. Try again in a few minutes." }], "We can't check codes right now. Try again in a few minutes."],
+    ['the server failed', [500, { error: 'db down' }], "couldn't reach the server"],
+  ])('explains a code that was not accepted when %s', async (_name, reply, message) => {
+    replies.status = [200, { ...fresh, codePending: true, pendingPhone: PHONE }];
+    replies.verify = reply;
+    await open();
+    await type('input[inputmode=numeric]', '123456');
+    await click(button('Confirm Code'));
+    expect(text()).toContain(message);
+    expect(text()).not.toContain('db down');
+  });
+
+  it.each([
     ['texting is not set up', [200, { sent: false, reason: 'twilio-not-configured' }], "aren't turned on yet"],
     ['the text was refused', [200, { sent: false, reason: 'sms-failed' }], "couldn't send a code"],
     ['the number replied STOP', [200, { sent: false, reason: 'opted-out' }], 'Text START'],
@@ -123,7 +137,7 @@ describe('sign-up form', () => {
 
   describe('when codes are limited', () => {
     beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 11, 27, 9, 30, 20) }));
-    afterEach(() => vi.useRealTimers());
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
     it.each([
       ['later today', 'too-many-codes', new Date(2026, 11, 27, 9, 40, 5), 'Please wait before asking for another code. You can try again today at 9:41 AM.'],
@@ -138,6 +152,17 @@ describe('sign-up form', () => {
       await click(button('Verify & Enable Alerts'));
       expect(text()).toContain(message);
       expect(text()).not.toContain('We sent');
+    });
+
+    it("gives the time in the reader's own time zone", async () => {
+      vi.stubEnv('TZ', 'America/Denver');
+      vi.setSystemTime(new Date('2026-12-28T02:30:00Z'));
+      replies['send-code'] = [429, { sent: false, reason: 'too-many-codes', retryAt: '2026-12-28T03:10:00Z' }];
+      await open();
+      await enterPhone();
+      await tickConsent();
+      await click(button('Verify & Enable Alerts'));
+      expect(text()).toContain('You can try again today at 8:10 PM.');
     });
 
     it('says when a new code can be sent, and keeps the code box open', async () => {
