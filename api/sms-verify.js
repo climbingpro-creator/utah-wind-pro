@@ -1,20 +1,33 @@
 /**
  * POST /api/sms-verify
  *
- * Two actions:
- *   { action: "send-code", phone: "+18015551234" }  — sends a 6-digit opt-in code
- *   { action: "verify",    code: "123456" }          — confirms the code, marks sms_verified
+ * Actions:
+ *   { action: "send-code", phone: "+18015551234", consent: "2026-12-27" }
+ *                                             — sends a 6-digit opt-in code; `consent` is the
+ *                                               version of the wording the person agreed to
+ *   { action: "verify",    code: "123456" }   — confirms the number the code was sent to
+ *   { action: "remove" }                      — deletes the number and its confirmation
+ *   { action: "status" }                      — what the settings screen should show
  *
- * Stores verification state in user_preferences.alerts JSONB to avoid schema changes.
+ * A new number stays pending until its code is entered, so an earlier confirmed number
+ * keeps working. Stores verification state in user_preferences.alerts JSONB to avoid
+ * schema changes; see lib/smsConsent.js.
  */
+import { randomInt } from 'node:crypto';
 import { verifyAuth, getSupabase } from './lib/supabase.js';
-import { trySms } from './lib/sendSessionAlert.js';
+import { countTry } from './lib/codeTries.js';
+import { isSmsConfigured, trySms } from './lib/sendSessionAlert.js';
+import {
+  CODE_LIFE_MS, DEFAULT_ALERTS, confirmation, confirmedPhone, isLive, readPreferences,
+  sameSignature, sign, toUsPhone, updatePreferences, withPending, withoutConsent,
+} from './lib/smsConsent.js';
 
-function toE164(raw) {
-  const digits = (raw || '').replace(/\D/g, '');
-  if (digits.length === 10) return `+1${digits}`;
-  if (digits.length === 11 && digits[0] === '1') return `+${digits}`;
-  return digits ? `+${digits}` : null;
+const MAX_TRIES = 5;
+
+// Riders can read their own row directly, so the code itself is never stored. They can
+// write to it too, so changing the number, the time or the consent breaks the match.
+function hashCode(userId, { phone, sent_at: sentAt, consent }, code) {
+  return sign('sms-code', userId, phone, sentAt, consent, code);
 }
 
 export default async function handler(req, res) {
@@ -34,35 +47,38 @@ export default async function handler(req, res) {
 
   try {
     if (action === 'send-code') {
-      const phone = toE164(body?.phone);
-      if (!phone) return res.status(400).json({ error: 'Valid phone number required' });
+      const phone = toUsPhone(body?.phone);
+      if (!phone) return res.status(400).json({ sent: false, error: 'Valid US phone number required' });
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(body?.consent || '')) {
+        return res.status(400).json({ sent: false, reason: 'consent-required', error: 'Agree to receive texts first' });
+      }
+      if (!isSmsConfigured()) {
+        return res.status(200).json({ sent: false, reason: 'twilio-not-configured' });
+      }
 
-      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const code = String(randomInt(100000, 1000000));
+      const pending = { phone, sent_at: new Date().toISOString(), consent: body.consent, accepted: false };
+      pending.hash = hashCode(userId, pending, code);
+      const isStillWaiting = (row) => row?.alerts?.sms_pending?.hash === pending.hash;
 
-      const { data: existing } = await supabase
-        .from('user_preferences')
-        .select('alerts')
-        .eq('user_id', userId)
-        .single();
-
-      const alerts = existing?.alerts || {};
-      alerts.sms_code = code;
-      alerts.sms_code_sent_at = new Date().toISOString();
-      alerts.sms_verified = false;
-
-      await supabase
-        .from('user_preferences')
-        .upsert({
-          user_id: userId,
-          phone,
-          alerts,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: 'user_id' });
+      let earlier;
+      await updatePreferences(supabase, userId, (row) => {
+        const alerts = row?.alerts || DEFAULT_ALERTS;
+        earlier = isLive(alerts.sms_pending) ? alerts.sms_pending : null;
+        pending.paused = alerts.paused === true;
+        return { alerts: withPending(alerts, pending) };
+      });
 
       const smsResult = await trySms(
         phone,
         `LiftForecast verification code: ${code}\n\nReply STOP to opt out. Msg & data rates may apply.`
       );
+
+      // Sending takes seconds. If the number was removed or another code requested
+      // meanwhile, that wins. A failed resend leaves an earlier code, which did go out, usable.
+      await updatePreferences(supabase, userId, (row) => (isStillWaiting(row)
+        ? { alerts: withPending(row.alerts, smsResult.success ? { ...pending, accepted: true } : earlier) }
+        : null));
 
       return res.status(200).json({
         sent: smsResult.success,
@@ -72,62 +88,70 @@ export default async function handler(req, res) {
 
     if (action === 'verify') {
       const code = String(body?.code || '').trim();
-      if (!code || code.length !== 6) return res.status(400).json({ error: 'Enter 6-digit code' });
+      if (!/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Enter 6-digit code' });
 
-      const { data: row } = await supabase
-        .from('user_preferences')
-        .select('alerts, phone')
-        .eq('user_id', userId)
-        .single();
+      const pending = (await readPreferences(supabase, userId))?.alerts?.sms_pending;
+      const isStillWaiting = (row) => !!pending && row?.alerts?.sms_pending?.hash === pending.hash;
+      if (!isLive(pending)) return res.status(400).json({ error: 'Code expired — request a new one' });
 
-      if (!row) return res.status(404).json({ error: 'No preferences found' });
+      // Count the try before checking it, so guesses at the same moment can't share one.
+      const tries = await countTry(pending.hash, CODE_LIFE_MS);
+      if (tries === null) {
+        return res.status(503).json({ reason: 'tries-unavailable', error: "We can't check codes right now. Try again in a few minutes." });
+      }
+      if (tries > MAX_TRIES) return res.status(400).json({ error: 'Too many tries — request a new code' });
 
-      const alerts = row.alerts || {};
-
-      if (alerts.sms_code_sent_at) {
-        const elapsed = Date.now() - new Date(alerts.sms_code_sent_at).getTime();
-        if (elapsed > 10 * 60 * 1000) {
-          return res.status(400).json({ error: 'Code expired — request a new one' });
-        }
+      if (!sameSignature(pending.hash, hashCode(userId, pending, code))) {
+        if (tries < MAX_TRIES) return res.status(400).json({ error: 'Incorrect code' });
+        await updatePreferences(supabase, userId, (row) => (isStillWaiting(row) ? { alerts: withPending(row.alerts) } : null));
+        return res.status(400).json({ error: 'Too many tries — request a new code' });
       }
 
-      if (alerts.sms_code !== code) {
-        return res.status(400).json({ error: 'Incorrect code' });
-      }
-
-      delete alerts.sms_code;
-      delete alerts.sms_code_sent_at;
-      alerts.sms_verified = true;
-      alerts.sms_verified_at = new Date().toISOString();
-
-      await supabase
-        .from('user_preferences')
-        .update({ alerts, updated_at: new Date().toISOString() })
-        .eq('user_id', userId);
+      // Confirming turns alerts on, but not if they were paused after the code was requested.
+      const saved = await updatePreferences(supabase, userId, (row) => (isStillWaiting(row) ? {
+        phone: pending.phone,
+        alerts: {
+          ...withPending(row.alerts),
+          paused: row.alerts.paused === true && !pending.paused,
+          ...confirmation(userId, pending),
+        },
+      } : null));
+      if (!saved) return res.status(400).json({ error: 'Code expired — request a new one' });
 
       await trySms(
-        row.phone,
-        'You\'re verified! You\'ll now receive LiftForecast wind & weather alerts. Reply STOP anytime to unsubscribe.'
+        pending.phone,
+        'LiftForecast: You\'re set to get session wind alerts. Msg frequency varies. Msg & data rates may apply. Reply HELP for help or STOP to cancel.'
       );
 
       return res.status(200).json({ verified: true });
     }
 
+    if (action === 'remove') {
+      await updatePreferences(supabase, userId, (row) => (
+        row ? { phone: null, alerts: withoutConsent(row.alerts) } : null
+      ));
+      return res.status(200).json({ removed: true });
+    }
+
     if (action === 'status') {
-      const { data: row } = await supabase
-        .from('user_preferences')
-        .select('alerts, phone')
-        .eq('user_id', userId)
-        .single();
+      const row = await readPreferences(supabase, userId);
+      const alerts = row?.alerts || {};
+      const pending = alerts.sms_pending;
+      const codePending = isLive(pending) && pending.accepted === true;
 
       return res.status(200).json({
         phone: row?.phone || null,
-        verified: row?.alerts?.sms_verified === true,
-        codePending: !!(row?.alerts?.sms_code),
+        verified: !!confirmedPhone(row),
+        codePending,
+        pendingPhone: codePending ? pending.phone : null,
+        paused: alerts.paused === true,
+        quietStart: alerts.quietStart || DEFAULT_ALERTS.quietStart,
+        quietEnd: alerts.quietEnd || DEFAULT_ALERTS.quietEnd,
+        textingAvailable: isSmsConfigured(),
       });
     }
 
-    return res.status(400).json({ error: 'Unknown action — use send-code, verify, or status' });
+    return res.status(400).json({ error: 'Unknown action — use send-code, verify, remove, or status' });
   } catch (err) {
     console.error('[sms-verify]', err);
     return res.status(500).json({ error: err.message });

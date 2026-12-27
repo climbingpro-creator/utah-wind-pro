@@ -9,6 +9,7 @@
 import webpush from 'web-push';
 import { verifyAuth, getSupabase } from '../lib/supabase.js';
 import { trySms } from '../lib/sendSessionAlert.js';
+import { confirmedPhone } from '../lib/smsConsent.js';
 
 const ALLOWED_ADMINS = ['tyler@aspenearth.com', 'climbingpro@gmail.com'];
 
@@ -64,9 +65,9 @@ export default async function handler(req, res) {
 
       const { data: verifiedRows } = await supabase
         .from('user_preferences')
-        .select('alerts')
+        .select('user_id, alerts, phone')
         .not('phone', 'is', null);
-      diagnostics.smsOptedIn = (verifiedRows || []).filter(r => r.alerts?.sms_verified === true).length;
+      diagnostics.smsOptedIn = (verifiedRows || []).filter(confirmedPhone).length;
     } catch (err) {
       diagnostics.supabaseError = err.message;
     }

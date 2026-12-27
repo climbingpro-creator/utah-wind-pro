@@ -1,9 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { MessageSquare, X, Phone, Bell, BellOff, Clock, MapPin, Zap, Waves, Wind, Shield, Check, ChevronRight, Smartphone, Loader, ShieldCheck } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
-import { getSMSPrefs, saveSMSPrefs, syncToServer, formatPhone, isValidPhone } from '../services/SMSNotificationService';
+import { getSMSPrefs, saveSMSPrefs, syncToServer, setPaused, callSmsVerify, formatPhone, isValidPhone } from '../services/SMSNotificationService';
 import { getPushStatus, subscribeToPush, unsubscribeFromPush } from '../services/PushService';
 import { isNativeApp } from '@utahwind/weather';
+
+// The server keeps this with each confirmation as proof of what the person
+// agreed to. Change it whenever the consent wording below changes.
+const CONSENT_VERSION = '2026-12-27';
+
+const SEND_FAILURES = {
+  'twilio-not-configured': "Text messages aren't turned on yet, so we didn't send a code or save your number. You can use push notifications instead.",
+  'opted-out': 'This number replied STOP to our texts. Text START to that same conversation, then try again.',
+  'consent-required': 'Tick the box to agree to texts first.',
+  'sms-failed': "We couldn't send a code, and we didn't save your number. Check it and try again.",
+};
 
 const ALERT_TYPES = [
   { id: 'windThreshold', label: 'Wind Threshold Reached', desc: 'Alert when wind hits your target speed', icon: Wind, color: 'text-emerald-500' },
@@ -41,13 +52,42 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
   const [phoneInput, setPhoneInput] = useState(prefs.phone);
   const [saved, setSaved] = useState(false);
   const [syncStatus, setSyncStatus] = useState(null);
+  const [server, setServer] = useState(null); // /api/sms-verify status, { error }, or null while loading
+  const [serverBusy, setServerBusy] = useState(false);
+  const [serverError, setServerError] = useState(null);
+  const [consent, setConsent] = useState(false);
   const [step, setStep] = useState(prefs.phone ? 'settings' : 'setup');
   const [pushStatus, setPushStatus] = useState('loading');
   const [pushBusy, setPushBusy] = useState(false);
   const [verifyCode, setVerifyCode] = useState('');
   const [verifySending, setVerifySending] = useState(false);
   const [verifyError, setVerifyError] = useState(null);
-  const [smsVerified, setSmsVerified] = useState(false);
+  const smsVerified = server?.verified === true;
+
+  const remember = useCallback((changes) => {
+    setPrefs(prev => {
+      const updated = { ...prev, ...changes };
+      saveSMSPrefs(updated);
+      return updated;
+    });
+  }, []);
+
+  const loadServerState = useCallback(async () => {
+    const state = await callSmsVerify({ action: 'status' });
+    if (state.error) { setServer({ error: state.error }); return; }
+    setServer(state);
+    remember({
+      phone: state.phone || '',
+      enabled: state.verified && !state.paused,
+      quietHours: { start: parseInt(state.quietStart, 10), end: parseInt(state.quietEnd, 10) },
+    });
+    if (state.codePending) {
+      setPhoneInput(state.pendingPhone);
+      setStep('verify');
+    } else {
+      setStep(state.phone ? 'settings' : 'setup');
+    }
+  }, [remember]);
 
   useEffect(() => {
     if (isOpen) {
@@ -55,7 +95,9 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
       setPrefs(loaded);
       setPhoneInput(loaded.phone);
       setStep(loaded.phone ? 'settings' : 'setup');
-      setSmsVerified(loaded.verified || false);
+      setServer(null);
+      setServerError(null);
+      setConsent(false);
       setVerifyCode('');
       setVerifyError(null);
       if (isNativeApp()) {
@@ -63,94 +105,60 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
       } else {
         getPushStatus().then(setPushStatus);
       }
-      if (loaded.phone && loaded.enabled) {
-        syncToServer(loaded).catch(() => {});
-      }
-      if (loaded.phone) {
-        checkVerifyStatus().catch(() => {});
-      }
+      loadServerState();
     }
-  }, [isOpen]);
-
-  const getAuthToken = async () => {
-    try {
-      const { supabase } = await import('../lib/supabase');
-      if (!supabase) return null;
-      const { data } = await supabase.auth.getSession();
-      return data?.session?.access_token || null;
-    } catch { return null; }
-  };
-
-  const checkVerifyStatus = async () => {
-    try {
-      const token = await getAuthToken();
-      if (!token) return;
-      const apiOrigin = import.meta.env.VITE_API_ORIGIN || '';
-      const resp = await fetch(`${apiOrigin}/api/sms-verify`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'status' }),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        setSmsVerified(data.verified);
-        if (data.codePending && !data.verified) setStep('verify');
-      }
-    } catch { /* ignore */ }
-  };
+  }, [isOpen, loadServerState]);
 
   const sendVerificationCode = async (phone) => {
     setVerifySending(true);
     setVerifyError(null);
-    try {
-      const token = await getAuthToken();
-      if (!token) { setVerifyError('Sign in required'); setVerifySending(false); return; }
-      const apiOrigin = import.meta.env.VITE_API_ORIGIN || '';
-      const resp = await fetch(`${apiOrigin}/api/sms-verify`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'send-code', phone }),
-      });
-      const data = await resp.json();
-      if (data.sent) {
-        setStep('verify');
-      } else {
-        setVerifyError(data.reason === 'sms-failed'
-          ? 'SMS delivery pending — A2P campaign under review. Your number is saved and will be verified once approved.'
-          : (data.reason || 'Could not send code'));
-      }
-    } catch (err) {
-      setVerifyError(err.message);
-    }
+    const reply = await callSmsVerify({ action: 'send-code', phone, consent: CONSENT_VERSION });
+    if (reply.sent) setStep('verify');
+    else setVerifyError(SEND_FAILURES[reply.reason] || reply.error || SEND_FAILURES['sms-failed']);
     setVerifySending(false);
   };
 
   const confirmVerificationCode = async () => {
     setVerifySending(true);
     setVerifyError(null);
-    try {
-      const token = await getAuthToken();
-      if (!token) { setVerifyError('Sign in required'); setVerifySending(false); return; }
-      const apiOrigin = import.meta.env.VITE_API_ORIGIN || '';
-      const resp = await fetch(`${apiOrigin}/api/sms-verify`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'verify', code: verifyCode }),
-      });
-      const data = await resp.json();
-      if (data.verified) {
-        setSmsVerified(true);
-        const updated = { ...prefs, phone: phoneInput, enabled: true, verified: true };
-        saveSMSPrefs(updated);
-        setPrefs(updated);
-        setStep('settings');
-      } else {
-        setVerifyError(data.error || 'Verification failed');
-      }
-    } catch (err) {
-      setVerifyError(err.message);
+    const reply = await callSmsVerify({ action: 'verify', code: verifyCode });
+    if (reply.verified) {
+      setStep('settings');
+      await loadServerState();
+    } else {
+      setVerifyError(reply.error || 'Verification failed');
     }
     setVerifySending(false);
+  };
+
+  const togglePaused = async () => {
+    const paused = !server.paused;
+    setServerBusy(true);
+    setServerError(null);
+    const result = await setPaused(paused);
+    if (result.success) {
+      setServer(prev => ({ ...prev, paused }));
+      remember({ enabled: server.verified && !paused });
+    } else {
+      setServerError(paused ? "Couldn't pause. Your alerts are still on. Try again." : "Couldn't resume. Your alerts are still paused. Try again.");
+    }
+    setServerBusy(false);
+  };
+
+  const removeNumber = async () => {
+    setServerBusy(true);
+    setServerError(null);
+    const reply = await callSmsVerify({ action: 'remove' });
+    if (reply.removed) {
+      setServer(prev => ({ ...prev, phone: null, verified: false }));
+      remember({ phone: '', enabled: false });
+      setPhoneInput('');
+      setConsent(false);
+      setStep('setup');
+    } else {
+      setServerError("Couldn't remove your number. It's still saved. Try again.");
+    }
+    setServerBusy(false);
   };
 
   const handlePushToggle = async () => {
@@ -193,15 +201,15 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
   };
 
   const handleSave = async () => {
-    const updated = { ...prefs, phone: phoneInput };
-    saveSMSPrefs(updated);
-    setPrefs(updated);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2500);
+    saveSMSPrefs(prefs);
 
     setSyncStatus('syncing');
-    const result = await syncToServer(updated);
+    const result = await syncToServer(prefs);
     setSyncStatus(result.success ? 'synced' : 'failed');
+    if (result.success) {
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2500);
+    }
     setTimeout(() => setSyncStatus(null), 4000);
   };
 
@@ -232,6 +240,8 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
 
   if (!isOpen) return null;
 
+  const sessionAlertsOn = !!server && !server.error && !server.paused;
+
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto">
       <div className="flex items-center justify-center min-h-screen p-4">
@@ -244,12 +254,12 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
             <div className="flex items-center gap-2">
               <MessageSquare className="w-5 h-5 text-sky-500" />
               <h2 className="text-base font-bold text-[var(--text-primary)]">Text Alerts</h2>
-              {prefs.enabled && prefs.phone && (
+              {server?.phone && (
                 <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full uppercase ${
                   smsVerified
                     ? 'bg-emerald-500/10 text-emerald-500'
                     : 'bg-amber-500/10 text-amber-500'
-                }`}>{smsVerified ? 'Verified' : 'Pending'}</span>
+                }`}>{smsVerified ? 'Verified' : 'Not confirmed'}</span>
               )}
             </div>
             <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-[var(--bg-card-hover)] text-[var(--text-tertiary)]">
@@ -269,15 +279,16 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                   </div>
                   <h3 className="text-lg font-bold text-[var(--text-primary)]">Never Miss a Session</h3>
                   <p className="text-sm text-[var(--text-secondary)] mt-2 leading-relaxed">
-                    Get instant text alerts when wind hits your target speed, glass conditions appear, or severe weather approaches.
+                    Get a text when wind is forecast at your spots. Pick spots with the "Alert Me" button on the map.
                   </p>
                 </div>
 
                 <div>
-                  <label className="data-label block mb-2">Phone Number</label>
+                  <label htmlFor="sms-phone" className="data-label block mb-2">Phone Number</label>
                   <div className="relative">
                     <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-tertiary)]" />
                     <input
+                      id="sms-phone"
                       type="tel"
                       value={phoneInput}
                       onChange={(e) => setPhoneInput(e.target.value)}
@@ -290,31 +301,32 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                       }`}
                     />
                   </div>
-                  <p className="text-[11px] text-[var(--text-tertiary)] mt-1.5">
-                    Standard message rates apply. Text STOP anytime to unsubscribe.
+                  <div className="flex items-start gap-2.5 mt-3">
+                    <input
+                      id="sms-consent"
+                      type="checkbox"
+                      checked={consent}
+                      onChange={(e) => setConsent(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 shrink-0 accent-sky-500"
+                    />
+                    <label htmlFor="sms-consent" className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                      I agree to receive a confirmation code and recurring automated session wind alert texts from LiftForecast (Arcadia INC) at this number. Message frequency varies. Message and data rates may apply. Reply HELP for help or STOP to opt out. Agreeing is not a condition of purchase.
+                    </label>
+                  </div>
+                  <p className="text-xs text-[var(--text-secondary)] mt-2 ml-[26px]">
+                    <a href="https://liftforecast.com/terms.html" target="_blank" rel="noopener noreferrer" className="text-sky-500 underline">Terms of Service</a>
+                    {' · '}
+                    <a href="https://liftforecast.com/privacy.html" target="_blank" rel="noopener noreferrer" className="text-sky-500 underline">Privacy Policy</a>
                   </p>
-                </div>
-
-                <div className="flex gap-3">
-                  {['Wind Alerts', 'Glass Alerts', 'Severe Weather'].map(label => (
-                    <div key={label} className={`flex-1 text-center p-3 rounded-lg border ${
-                      isDark ? 'border-slate-700 bg-slate-800/50' : 'border-slate-100 bg-slate-50'
-                    }`}>
-                      <p className="text-xs font-semibold text-[var(--text-primary)]">{label}</p>
-                    </div>
-                  ))}
                 </div>
 
                 <button
                   onClick={() => {
-                    if (isValidPhone(phoneInput)) {
-                      setPrefs(prev => ({ ...prev, enabled: true, phone: phoneInput }));
-                      sendVerificationCode(phoneInput);
-                    }
+                    if (isValidPhone(phoneInput) && consent) sendVerificationCode(phoneInput);
                   }}
-                  disabled={!isValidPhone(phoneInput) || verifySending}
+                  disabled={!isValidPhone(phoneInput) || !consent || verifySending}
                   className={`w-full py-3 rounded-lg text-sm font-bold flex items-center justify-center gap-2 transition-all ${
-                    isValidPhone(phoneInput) && !verifySending
+                    isValidPhone(phoneInput) && consent && !verifySending
                       ? 'bg-sky-500 text-white hover:bg-sky-600 shadow-sm'
                       : 'bg-slate-200 text-slate-400 cursor-not-allowed dark:bg-slate-700 dark:text-slate-500'
                   }`}
@@ -331,21 +343,15 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                     isDark ? 'bg-amber-500/10 border border-amber-500/20 text-amber-400' : 'bg-amber-50 border border-amber-200 text-amber-700'
                   }`}>
                     {verifyError}
-                    {verifyError.includes('A2P') && (
-                      <button
-                        onClick={() => {
-                          setPrefs(prev => ({ ...prev, enabled: true, phone: phoneInput }));
-                          saveSMSPrefs({ ...prefs, enabled: true, phone: phoneInput });
-                          syncToServer({ ...prefs, enabled: true, phone: phoneInput }).catch(() => {});
-                          setStep('settings');
-                        }}
-                        className="block mt-2 text-sky-500 hover:text-sky-400 font-bold"
-                      >
-                        Continue to settings anyway (verify later)
-                      </button>
-                    )}
                   </div>
                 )}
+
+                <button
+                  onClick={() => { setVerifyError(null); setStep('settings'); }}
+                  className="w-full py-2 text-xs text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
+                >
+                  Other alert settings
+                </button>
               </div>
             ) : step === 'verify' ? (
               /* VERIFY STEP — Enter 6-digit code */
@@ -421,53 +427,75 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
               <div className="space-y-5">
                 {/* Master Toggle */}
                 <div className={`flex items-center justify-between p-4 rounded-lg border ${
-                  prefs.enabled
+                  sessionAlertsOn
                     ? (isDark ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-emerald-200 bg-emerald-50')
                     : (isDark ? 'border-slate-700 bg-slate-800' : 'border-slate-200 bg-slate-50')
                 }`}>
                   <div className="flex items-center gap-3">
-                    {prefs.enabled ? <Bell className="w-5 h-5 text-emerald-500" /> : <BellOff className="w-5 h-5 text-[var(--text-tertiary)]" />}
+                    {sessionAlertsOn ? <Bell className="w-5 h-5 text-emerald-500" /> : <BellOff className="w-5 h-5 text-[var(--text-tertiary)]" />}
                     <div>
                       <p className="text-sm font-semibold text-[var(--text-primary)]">
-                        {prefs.enabled ? 'Alerts Active' : 'Alerts Paused'}
+                        {!server ? 'Checking session alerts...' : server.error ? 'Session Alerts: Status Unavailable' : sessionAlertsOn ? 'Session Alerts On' : 'Session Alerts Paused'}
                       </p>
-                      <p className="text-xs text-[var(--text-tertiary)]">{formatPhone(prefs.phone)}</p>
+                      <p className="text-xs text-[var(--text-tertiary)]">
+                        {server?.error || (server?.paused ? 'No session texts or pushes until you turn this on'
+                          : smsVerified ? `Texts go to ${formatPhone(server.phone)}`
+                          : server ? 'No confirmed number, so no texts' : '')}
+                      </p>
                     </div>
                   </div>
                   <button
-                    onClick={() => setPrefs(prev => ({ ...prev, enabled: !prev.enabled }))}
-                    className={`relative w-12 h-6 rounded-full transition-colors ${
-                      prefs.enabled ? 'bg-emerald-500' : isDark ? 'bg-slate-600' : 'bg-slate-300'
+                    onClick={togglePaused}
+                    disabled={!server || !!server.error || serverBusy}
+                    role="switch"
+                    aria-checked={sessionAlertsOn}
+                    aria-label="Session alerts"
+                    className={`relative w-12 h-6 rounded-full transition-colors disabled:opacity-50 ${
+                      sessionAlertsOn ? 'bg-emerald-500' : isDark ? 'bg-slate-600' : 'bg-slate-300'
                     }`}
                   >
-                    <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                      prefs.enabled ? 'translate-x-6' : 'translate-x-0.5'
+                    <span className={`absolute top-0.5 left-0 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      sessionAlertsOn ? 'translate-x-6' : 'translate-x-0.5'
                     }`} />
                   </button>
                 </div>
 
+                {serverError && (
+                  <p role="alert" className={`text-xs font-semibold ${isDark ? 'text-red-400' : 'text-red-600'}`}>{serverError}</p>
+                )}
+
                 {/* SMS Verification Status */}
-                {prefs.phone && !smsVerified && (
+                {server?.phone && !smsVerified && (
                   <div className={`flex items-center gap-3 p-3 rounded-lg border ${
                     isDark ? 'border-amber-500/20 bg-amber-500/5' : 'border-amber-200 bg-amber-50'
                   }`}>
                     <ShieldCheck className="w-5 h-5 text-amber-500 shrink-0" />
                     <div className="flex-1">
-                      <p className="text-xs font-semibold text-amber-500">Phone Not Yet Verified</p>
+                      <p className="text-xs font-semibold text-amber-500">Phone Not Confirmed</p>
                       <p className="text-[10px] text-[var(--text-tertiary)]">
-                        SMS delivery requires A2P approval (in progress). Your number is saved and you'll be able to verify once approved.
+                        {server.textingAvailable
+                          ? `We won't text ${formatPhone(server.phone)} until you confirm it.`
+                          : `Text messages aren't turned on yet. When they are, we won't text ${formatPhone(server.phone)} until you confirm it.`}
                       </p>
+                      {server.textingAvailable && (
+                        <button
+                          onClick={() => { setPhoneInput(formatPhone(server.phone)); setStep('setup'); }}
+                          className="mt-1 text-xs font-bold text-sky-500 hover:text-sky-400"
+                        >
+                          Confirm this number
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
-                {prefs.phone && smsVerified && (
+                {smsVerified && (
                   <div className={`flex items-center gap-3 p-3 rounded-lg border ${
                     isDark ? 'border-emerald-500/20 bg-emerald-500/5' : 'border-emerald-200 bg-emerald-50'
                   }`}>
                     <ShieldCheck className="w-5 h-5 text-emerald-500 shrink-0" />
                     <div>
                       <p className="text-xs font-semibold text-emerald-500">Phone Verified</p>
-                      <p className="text-[10px] text-[var(--text-tertiary)]">SMS alerts confirmed for {formatPhone(prefs.phone)}</p>
+                      <p className="text-[10px] text-[var(--text-tertiary)]">Confirmed: {formatPhone(server.phone)}{server.textingAvailable ? '' : ". Text messages aren't turned on right now."}</p>
                     </div>
                   </div>
                 )}
@@ -499,7 +527,7 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                         isDark ? 'bg-slate-600' : 'bg-slate-300'
                       } ${pushBusy ? 'opacity-50' : ''}`}
                     >
-                      <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      <span className={`absolute top-0.5 left-0 w-5 h-5 rounded-full bg-white shadow transition-transform ${
                         pushStatus === 'subscribed' ? 'translate-x-6' : 'translate-x-0.5'
                       }`} />
                     </button>
@@ -508,7 +536,7 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
 
                 {/* Alert Types */}
                 <div>
-                  <h3 className="data-label mb-3">Alert Types</h3>
+                  <h3 className="data-label mb-3">Push Alert Types</h3>
                   <div className="space-y-2">
                     {ALERT_TYPES.map(alert => (
                       <button
@@ -623,7 +651,8 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
 
                 {/* Quiet Hours */}
                 <div>
-                  <h3 className="data-label mb-3">Quiet Hours (no texts)</h3>
+                  <h3 className="data-label mb-3">Quiet Hours</h3>
+                  <p className="text-[11px] text-[var(--text-tertiary)] -mt-2 mb-3">No session texts or pushes between these times, Mountain time.</p>
                   <div className="flex items-center gap-3">
                     <div className="flex-1">
                       <label className="text-[11px] text-[var(--text-tertiary)] block mb-1">From</label>
@@ -660,6 +689,7 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                 {/* Save Button */}
                 <button
                   onClick={handleSave}
+                  disabled={serverBusy || syncStatus === 'syncing'}
                   className="w-full py-3 rounded-lg text-sm font-bold bg-sky-500 text-white hover:bg-sky-600 shadow-sm transition-all flex items-center justify-center gap-2"
                 >
                   {saved ? (
@@ -678,22 +708,29 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                     syncStatus === 'failed' ? 'text-amber-500' :
                     'text-slate-400'
                   }`}>
-                    {syncStatus === 'syncing' ? 'Syncing to server...' :
-                     syncStatus === 'synced' ? 'Synced to server — alerts active' :
-                     'Server sync failed — alerts saved locally only'}
+                    {syncStatus === 'syncing' ? 'Saving...' :
+                     syncStatus === 'synced' ? 'Saved to your account' :
+                     "Couldn't save to your account. Your alerts haven't changed. Try again."}
                   </p>
                 )}
 
-                <button
-                  onClick={() => {
-                    setStep('setup');
-                    setPhoneInput('');
-                    setPrefs(prev => ({ ...prev, phone: '', enabled: false }));
-                  }}
-                  className="w-full py-2 text-xs text-[var(--text-tertiary)] hover:text-red-500 transition-colors"
-                >
-                  Change phone number or remove
-                </button>
+                <div className="flex items-center justify-between">
+                  <button
+                    onClick={() => { setPhoneInput(''); setConsent(false); setVerifyError(null); setStep('setup'); }}
+                    className="py-2 text-xs text-sky-500 hover:text-sky-400 font-semibold"
+                  >
+                    {server?.phone ? 'Change number' : 'Add a phone number'}
+                  </button>
+                  {server?.phone && (
+                    <button
+                      onClick={removeNumber}
+                      disabled={serverBusy}
+                      className="py-2 text-xs text-[var(--text-tertiary)] hover:text-red-500 transition-colors"
+                    >
+                      Remove number
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>

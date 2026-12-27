@@ -12,7 +12,8 @@
     "dev": "turbo dev",
     "build": "turbo build",
     "lint": "turbo lint",
-    "test": "turbo test",
+    "test": "turbo test && npm run test:api",
+    "test:api": "vitest run --root tests/api",
     "rebuild-models": "node scripts/rebuild-models-365.js",
     "rebuild-models:dry": "node scripts/rebuild-models-365.js --dry-run",
     "backtest:compare-models": "node scripts/compare-models-365-backtest.mjs",
@@ -33,6 +34,8 @@
     "web-push": "^3.6.7"
   },
   "devDependencies": {
+    "ioredis": "^5.11.1",
+    "ioredis-mock": "^8.13.1",
     "sharp": "^0.34.5",
     "turbo": "^2.5.3"
   }

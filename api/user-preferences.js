@@ -8,12 +8,17 @@
  *   user_id        UUID (FK → auth.users)
  *   default_lake   TEXT
  *   activities     TEXT[]    e.g. ['kiting','sailing']
- *   alerts         JSONB     { windThreshold, glassNotify, quietStart, quietEnd, ... }
- *   phone          TEXT      for SMS alerts
+ *   alerts         JSONB     { windThreshold, glassNotify, quietStart, quietEnd, paused, ... }
+ *                            Saves merge into it, so one app can't erase the other's settings.
+ *                            `sms_` keys are private; see lib/smsConsent.js.
+ *   phone          TEXT      for SMS alerts. Confirmed only through /api/sms-verify
  *   units          TEXT      'imperial' | 'metric'
  *   updated_at     TIMESTAMPTZ
  */
 import { verifyAuth, getSupabase } from './lib/supabase.js';
+import {
+  DEFAULT_ALERTS, onlyConsent, toUsPhone, updatePreferences, withoutConsent,
+} from './lib/smsConsent.js';
 
 function detectAppFromOrigin(req) {
   const origin = req.headers.origin || req.headers.referer || '';
@@ -67,23 +72,13 @@ async function getPreferences(res, userId, app) {
     user_id: userId,
     default_lake: 'utah-lake-zigzag',
     activities: ['kiting'],
-    alerts: {
-      windThreshold: 12,
-      glassNotify: true,
-      thermalNotify: true,
-      severeNotify: true,
-      dailyBriefing: true,
-      quietStart: '22:00',
-      quietEnd: '07:00',
-    },
+    alerts: DEFAULT_ALERTS,
     phone: null,
     units: 'imperial',
   };
 
-  prefs.tier = tierResult;
-
   res.setHeader('Cache-Control', 'private, max-age=60');
-  return res.status(200).json(prefs);
+  return res.status(200).json({ ...prefs, alerts: withoutConsent(prefs.alerts), tier: tierResult });
 }
 
 async function getUserTier(supabase, userId, app = 'wind') {
@@ -109,23 +104,28 @@ async function getUserTier(supabase, userId, app = 'wind') {
 async function savePreferences(req, res, userId) {
   const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
 
-  // Whitelist allowed fields
-  const allowed = ['default_lake', 'activities', 'alerts', 'phone', 'units'];
-  const update = { user_id: userId, updated_at: new Date().toISOString() };
-  for (const key of allowed) {
-    if (body[key] !== undefined) update[key] = body[key];
-  }
+  const phone = toUsPhone(body.phone);
+  if (body.phone && !phone) return res.status(400).json({ error: 'Valid US phone number required' });
 
-  const supabase = getSupabase();
-  const { data, error } = await supabase
-    .from('user_preferences')
-    .upsert(update, { onConflict: 'user_id' })
-    .select()
-    .single();
+  const saved = await updatePreferences(getSupabase(), userId, (row) => {
+    const update = {};
+    for (const key of ['default_lake', 'activities', 'units']) {
+      if (body[key] !== undefined) update[key] = body[key];
+    }
 
-  if (error) {
-    return res.status(500).json({ error: error.message });
-  }
+    if (body.alerts !== undefined || body.phone !== undefined) {
+      const stored = row?.alerts || DEFAULT_ALERTS;
+      const phoneChanged = body.phone !== undefined && phone !== (row?.phone ?? null);
+      if (phoneChanged) update.phone = phone;
 
-  return res.status(200).json(data);
+      update.alerts = {
+        ...withoutConsent(stored),
+        ...withoutConsent(body.alerts),
+        ...(phoneChanged ? {} : onlyConsent(stored)),
+      };
+    }
+    return update;
+  });
+
+  return res.status(200).json({ ...saved, alerts: withoutConsent(saved.alerts) });
 }
