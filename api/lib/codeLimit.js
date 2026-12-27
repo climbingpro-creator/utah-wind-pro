@@ -5,7 +5,7 @@
  * Call this right before sending a code, and nowhere else: alerts must never
  * depend on it. If Redis is missing, slow or down, the answer is no.
  */
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { isIPv6 } from 'node:net';
 import { Redis } from '@upstash/redis';
 
@@ -51,33 +51,32 @@ export function clientIp(req) {
 }
 
 // Phone numbers and IPs are personal data, so only a keyed hash reaches Redis.
-function keyFor({ limit, who }) {
+// Each place is its own key, so it expires on time even if more requests follow.
+function keysFor({ limit, who, max }) {
   const hash = createHmac('sha256', process.env.SUPABASE_SERVICE_ROLE_KEY).update(`${limit}|${who}`).digest('hex');
-  return `code-limit:${limit}:${hash}`;
+  return Array.from({ length: max }, (_, place) => `code-limit:${limit}:${hash}:${place}`);
 }
 
 // Runs as one step in Redis, so requests at the same moment can't share a place.
 // A refused request takes no place in any limit.
-// ARGV: now, id, then max and window for each key. Returns { blocking key, when it frees up }.
+// KEYS: every place of every limit, in order. ARGV: max and window for each limit.
+// Returns { blocking limit, milliseconds until it frees up }.
 const RESERVE = `
-local now = tonumber(ARGV[1])
-local blocking, free_at = 0, 0
-for i, key in ipairs(KEYS) do
-  local max, window = tonumber(ARGV[i * 2 + 1]), tonumber(ARGV[i * 2 + 2])
-  redis.call('ZREMRANGEBYSCORE', key, '-inf', string.format('%.0f', now - window))
-  if redis.call('ZCARD', key) >= max then
-    local entry = redis.call('ZRANGE', key, -max, -max, 'WITHSCORES')
-    local frees = tonumber(entry[2]) + window
-    if frees > free_at then blocking, free_at = i, frees end
+local blocking, wait, first, free = 0, 0, 1, {}
+for i = 1, #ARGV / 2 do
+  local max, soonest = tonumber(ARGV[i * 2 - 1]), nil
+  for k = first, first + max - 1 do
+    local left = redis.call('PTTL', KEYS[k])
+    if left < 0 then free[i] = KEYS[k] break end
+    if not soonest or left < soonest then soonest = left end
   end
+  if not free[i] and soonest >= wait then blocking, wait = i, soonest end
+  first = first + max
 end
 if blocking == 0 then
-  for i, key in ipairs(KEYS) do
-    redis.call('ZADD', key, ARGV[1], ARGV[2])
-    redis.call('PEXPIRE', key, ARGV[i * 2 + 2])
-  end
+  for i, key in ipairs(free) do redis.call('SET', key, 1, 'PX', ARGV[i * 2]) end
 end
-return { blocking, free_at }
+return { blocking, wait }
 `;
 
 let redis = null;
@@ -108,18 +107,19 @@ export async function reserveCodeText(request) {
   try {
     const reply = await getRedis().eval(
       RESERVE,
-      rules.map(keyFor),
-      [String(Date.now()), randomUUID(), ...rules.flatMap(({ max, windowMs }) => [String(max), String(windowMs)])],
+      rules.flatMap(keysFor),
+      rules.flatMap(({ max, windowMs }) => [String(max), String(windowMs)]),
     );
-    const [blocking, freeAt] = Array.isArray(reply) ? reply.map(Number) : [];
+    const [blocking, wait] = Array.isArray(reply) ? reply.map(Number) : [];
     if (blocking === 0) return { allowed: true };
-    if (!rules[blocking - 1] || !(freeAt > 0)) throw new Error('Unexpected reply from Redis');
+    if (!rules[blocking - 1] || !(wait >= 0)) throw new Error('Unexpected reply from Redis');
 
     const { limit } = rules[blocking - 1];
     if (limit === 'everyone') console.error(`[code-limit] daily cap reached for ${request.purpose}`);
-    return { allowed: false, limit, retryAt: new Date(freeAt).toISOString() };
+    return { allowed: false, limit, retryAt: new Date(Date.now() + wait).toISOString() };
   } catch (err) {
-    console.error('[code-limit] unavailable, refusing codes:', err.message);
+    // The Redis client puts the whole command in its message, so log only the kind of error.
+    console.error('[code-limit] unavailable, refusing codes:', err.name);
     return { allowed: false, limit: 'unavailable', retryAt: null };
   }
 }

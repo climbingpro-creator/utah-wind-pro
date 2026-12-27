@@ -464,10 +464,31 @@ describe('limits on code requests', () => {
     expect(texts).toHaveLength(0);
   }, 6000);
 
-  it('never sends a phone number or IP address to Redis', async () => {
+  it('gives Redis only scrambled phone numbers and IP addresses, each for at most 24 hours', async () => {
+    const DAY = 24 * 60 * MINUTE;
     await sendCode();
-    const keys = await redis.keys('*');
-    expect(keys.length).toBeGreaterThan(0);
-    expect(keys.join()).not.toMatch(/8015550100|203\.0\.113/);
+    const first = await redis.keys('*');
+    expect(first.length).toBeGreaterThan(0);
+    later(23 * 60 * MINUTE);
+    expect((await sendCode()).body.sent).toBe(true);
+    for (const key of await redis.keys('*')) {
+      expect(key + await redis.get(key)).not.toMatch(/8015550100|203\.0\.113/);
+      expect(await redis.pttl(key)).toBeLessThanOrEqual(DAY);
+    }
+    later(60 * MINUTE);
+    const second = await redis.keys('code-limit:phone:*');
+    expect(second).toHaveLength(1);
+    expect(first).not.toContain(second[0]);
+  });
+
+  it.each([
+    ['Twilio rejects the number', () => { twilio = ({ To }) => json({ code: 21211, message: `The 'To' number ${To} is not a valid phone number.` }, 400); }],
+    ['Redis returns an error', () => { limiterDown = () => json({ error: 'ERR' }, 400); }],
+  ])('logs no phone number, IP address or scrambled form when %s', async (_name, arrange) => {
+    arrange();
+    expect((await sendCode()).body.sent).toBe(false);
+    const logged = ['log', 'warn', 'error'].flatMap(level => console[level].mock.calls).map(args => args.map(String).join(' ')).join('\n');
+    expect(logged).not.toBe('');
+    expect(logged).not.toMatch(/8015550100|203\.0\.113|[0-9a-f]{64}/);
   });
 });
