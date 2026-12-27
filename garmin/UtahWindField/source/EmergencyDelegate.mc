@@ -28,7 +28,7 @@ class EmergencyDelegate extends WatchUi.BehaviorDelegate {
             // ST_ARMED → send immediately
             _view.sendNow();
         }
-        // In SENDING or SENT states, SELECT does nothing
+        // In SENDING, SENT or NOT_SENT states, SELECT does nothing
 
         return true;
     }
@@ -38,8 +38,8 @@ class EmergencyDelegate extends WatchUi.BehaviorDelegate {
 
         var state = _view.getState();
 
-        if (state == 1 || state == 2 || state == 3) {
-            // Armed, sending, or sent → cancel
+        if (state != 0) {
+            // Armed, sending, sent or not sent → cancel
             _view.cancelAlert();
             return true;
         }
