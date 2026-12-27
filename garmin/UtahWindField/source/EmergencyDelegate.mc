@@ -19,32 +19,16 @@ class EmergencyDelegate extends WatchUi.BehaviorDelegate {
     function onSelect() {
         if (_view == null) { return true; }
 
-        var state = _view.getState();
-
-        if (state == 0) {
-            // ST_IDLE → arm
-            _view.armAlert();
-        } else if (state == 1) {
-            // ST_ARMED → send immediately
-            _view.sendNow();
-        }
-        // In SENDING, SENT or NOT_SENT states, SELECT does nothing
-
+        _view.onSelectPressed();
         return true;
     }
 
     function onBack() {
         if (_view == null) { return true; }
 
-        var state = _view.getState();
+        if (_view.onBackPressed()) { return true; }
 
-        if (state != 0) {
-            // Armed, sending, sent or not sent → cancel
-            _view.cancelAlert();
-            return true;
-        }
-
-        // ST_IDLE — use default back behavior (end session or exit)
+        // Idle — use default back behavior (end session or exit)
         var app = Application.getApp();
         if (app.isRecording) {
             var dialog = new WatchUi.Confirmation("End session?");
