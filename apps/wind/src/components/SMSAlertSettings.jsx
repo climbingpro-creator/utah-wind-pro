@@ -454,7 +454,7 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                       sessionAlertsOn ? 'bg-emerald-500' : isDark ? 'bg-slate-600' : 'bg-slate-300'
                     }`}
                   >
-                    <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                    <span className={`absolute top-0.5 left-0 w-5 h-5 rounded-full bg-white shadow transition-transform ${
                       sessionAlertsOn ? 'translate-x-6' : 'translate-x-0.5'
                     }`} />
                   </button>
@@ -527,7 +527,7 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
                         isDark ? 'bg-slate-600' : 'bg-slate-300'
                       } ${pushBusy ? 'opacity-50' : ''}`}
                     >
-                      <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      <span className={`absolute top-0.5 left-0 w-5 h-5 rounded-full bg-white shadow transition-transform ${
                         pushStatus === 'subscribed' ? 'translate-x-6' : 'translate-x-0.5'
                       }`} />
                     </button>
