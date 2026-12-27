@@ -135,6 +135,55 @@ describe('sign-up form', () => {
     expect(text()).not.toMatch(/We sent|A2P|under review|once approved/);
   });
 
+  describe('when codes are limited', () => {
+    beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 11, 27, 9, 30, 20) }));
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
+
+    it.each([
+      ['later today', 'too-many-codes', new Date(2026, 11, 27, 9, 40, 5), 'Please wait before asking for another code. You can try again today at 9:41 AM.'],
+      ['on another day', 'too-many-codes', new Date(2026, 11, 28, 8, 5, 0), 'You can try again Monday at 8:05 AM.'],
+      ['after midnight, once rounded up', 'too-many-codes', new Date(2026, 11, 27, 23, 59, 30), 'You can try again Monday at 12:00 AM.'],
+      ['when the daily cap is reached', 'daily-cap', new Date(2026, 11, 27, 18, 0, 0), "We can't send any more codes for now. You can try again today at 6:00 PM."],
+    ])('says when to try again: %s', async (_name, reason, at, message) => {
+      replies['send-code'] = [429, { sent: false, reason, retryAt: at.toISOString() }];
+      await open();
+      await enterPhone();
+      await tickConsent();
+      await click(button('Verify & Enable Alerts'));
+      expect(text()).toContain(message);
+      expect(text()).not.toContain('We sent');
+    });
+
+    it("gives the time in the reader's own time zone", async () => {
+      vi.stubEnv('TZ', 'America/Denver');
+      vi.setSystemTime(new Date('2026-12-28T02:30:00Z'));
+      replies['send-code'] = [429, { sent: false, reason: 'too-many-codes', retryAt: '2026-12-28T03:10:00Z' }];
+      await open();
+      await enterPhone();
+      await tickConsent();
+      await click(button('Verify & Enable Alerts'));
+      expect(text()).toContain('You can try again today at 8:10 PM.');
+    });
+
+    it('says when a new code can be sent, and keeps the code box open', async () => {
+      replies.status = [200, { ...fresh, codePending: true, pendingPhone: PHONE }];
+      replies['send-code'] = [429, { sent: false, reason: 'too-many-codes', retryAt: new Date(2026, 11, 27, 9, 31, 0).toISOString() }];
+      await open();
+      await click(button('Resend code'));
+      expect(text()).toContain('You can try again today at 9:31 AM.');
+      expect(button('Confirm Code')).toBeTruthy();
+    });
+
+    it('says to try again in a few minutes when the limit cannot be checked', async () => {
+      replies['send-code'] = [503, { sent: false, reason: 'limit-unavailable', error: 'x' }];
+      await open();
+      await enterPhone();
+      await tickConsent();
+      await click(button('Verify & Enable Alerts'));
+      expect(text()).toContain("We can't send codes right now, so we didn't save your number. Try again in a few minutes.");
+    });
+  });
+
   it('still leads to push settings without a number', async () => {
     replies.status = [200, { ...fresh, textingAvailable: false }];
     await open();

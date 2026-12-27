@@ -84,8 +84,10 @@ export async function trySms(phone, body) {
 
     if (!resp.ok) {
       const text = await resp.text();
-      console.error(`[sendSessionAlert] Twilio ${resp.status}: ${text}`);
-      const optedOut = text.includes(`"code":${TWILIO_OPTED_OUT}`) || text.includes(`"code": ${TWILIO_OPTED_OUT}`);
+      const code = Number(/"code":\s*(\d+)/.exec(text)?.[1]);
+      // Twilio's message can include the phone number, so log only its code.
+      console.error(`[sendSessionAlert] Twilio ${resp.status}, code ${code}`);
+      const optedOut = code === TWILIO_OPTED_OUT;
       return { method: 'sms', success: false, reason: optedOut ? 'opted-out' : 'sms-failed' };
     }
 

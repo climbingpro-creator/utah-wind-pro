@@ -9,12 +9,15 @@
  *   { action: "remove" }                      — deletes the number and its confirmation
  *   { action: "status" }                      — what the settings screen should show
  *
+ * Code requests are limited; see lib/codeLimit.js. A refusal says when to try again.
+ *
  * A new number stays pending until its code is entered, so an earlier confirmed number
  * keeps working. Stores verification state in user_preferences.alerts JSONB to avoid
  * schema changes; see lib/smsConsent.js.
  */
 import { randomInt } from 'node:crypto';
 import { verifyAuth, getSupabase } from './lib/supabase.js';
+import { clientIp, reserveCodeText } from './lib/codeLimit.js';
 import { countTry } from './lib/codeTries.js';
 import { isSmsConfigured, trySms } from './lib/sendSessionAlert.js';
 import {
@@ -23,6 +26,19 @@ import {
 } from './lib/smsConsent.js';
 
 const MAX_TRIES = 5;
+
+function refuseCode(res, { limit, retryAt }) {
+  if (!retryAt) {
+    return res.status(503).json({ sent: false, reason: 'limit-unavailable', error: "We can't send codes right now. Try again in a few minutes." });
+  }
+  res.setHeader('Retry-After', String(Math.max(1, Math.ceil((new Date(retryAt) - Date.now()) / 1000))));
+  return res.status(429).json({
+    sent: false,
+    reason: limit === 'everyone' ? 'daily-cap' : 'too-many-codes',
+    retryAt,
+    error: 'Too many codes requested. Try again later.',
+  });
+}
 
 // Riders can read their own row directly, so the code itself is never stored. They can
 // write to it too, so changing the number, the time or the consent breaks the match.
@@ -55,6 +71,9 @@ export default async function handler(req, res) {
       if (!isSmsConfigured()) {
         return res.status(200).json({ sent: false, reason: 'twilio-not-configured' });
       }
+
+      const place = await reserveCodeText({ purpose: 'session-alerts', accountId: userId, phone, ip: clientIp(req) });
+      if (!place.allowed) return refuseCode(res, place);
 
       const code = String(randomInt(100000, 1000000));
       const pending = { phone, sent_at: new Date().toISOString(), consent: body.consent, accepted: false };

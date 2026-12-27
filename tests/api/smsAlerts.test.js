@@ -158,14 +158,20 @@ afterEach(() => {
 
 async function call(handler, body, { method = 'POST', headers = { authorization: 'Bearer u1' } } = {}) {
   const res = {
-    setHeader() {}, status(code) { this.code = code; return this; },
+    headers: {}, setHeader(name, value) { this.headers[name] = value; },
+    status(code) { this.code = code; return this; },
     json(reply) { this.body = structuredClone(reply); return this; }, end() { return this; },
   };
   await handler({ method, headers, body, query: {} }, res);
   return res;
 }
 const as = (user) => ({ headers: { authorization: `Bearer ${user}` } });
-const sendCode = (phone = PHONE, user = 'u1') => call(smsVerify, { action: 'send-code', phone, consent: '2026-12-27' }, as(user));
+const sendCode = (phone = PHONE, { user = 'u1', ip = '203.0.113.1', headers = {} } = {}) => call(
+  smsVerify, { action: 'send-code', phone, consent: '2026-12-27' },
+  { headers: { authorization: `Bearer ${user}`, 'x-forwarded-for': ip, ...headers } },
+);
+const number = (i) => `+1801555${String(1000 + i)}`;
+const crowd = (count, request) => Promise.all(Array.from({ length: count }, (_, i) => sendCode(...request(i))));
 const verify = (code, user = 'u1') => call(smsVerify, { action: 'verify', code }, as(user));
 const remove = () => call(smsVerify, { action: 'remove' });
 const save = (body) => call(preferences, body);
@@ -179,11 +185,12 @@ const withPush = () => { pushSubs = [pushTo('u1')]; };
 
 /** Confirm a number the way a person does, then add any other settings. */
 async function signUp(phone = PHONE, alerts = {}, user = 'u1') {
-  await sendCode(phone, user);
+  await sendCode(phone, { user });
   expect((await verify(codeIn(texts.at(-1)), user)).body).toEqual({ verified: true });
   const saved = user === 'u1' ? row : others[user];
   saved.alerts = { ...saved.alerts, ...alerts };
   texts = [];
+  await redis.flushall(); // so signing up uses none of the code limits
 }
 
 describe('session alerts', () => {
@@ -367,7 +374,7 @@ describe('a number marked confirmed straight in the database', () => {
   });
 
   it('cannot be confirmed with a code copied from another account', async () => {
-    await sendCode(FRIEND, 'u2');
+    await sendCode(FRIEND, { user: 'u2' });
     row = { ...structuredClone(others.u2), user_id: 'u1' };
     expect((await verify(codeIn(texts[0]))).code).toBe(400);
     expect((await status()).verified).toBe(false);
@@ -606,8 +613,9 @@ describe('confirming a number', () => {
 
   it('keeps an earlier code working when a resend fails', async () => {
     await sendCode();
+    later(MINUTE);
     twilio = () => json({}, 500);
-    await sendCode();
+    expect((await sendCode()).body.reason).toBe('sms-failed');
     twilio = () => json({}, 201);
     expect((await verify(codeIn(texts[0]))).body).toEqual({ verified: true });
   });
@@ -728,5 +736,197 @@ describe('confirming a number', () => {
     expect(JSON.stringify(row)).not.toMatch(/sms_/);
     await runAlerts();
     expect(texts).toHaveLength(0);
+  });
+});
+
+describe('limits on code requests', () => {
+  const ipOf = (i) => `198.51.${i >> 8}.${i & 255}`;
+
+  it('texts one number once when many accounts ask at the same moment', async () => {
+    const replies = await crowd(50, (i) => [PHONE, { user: `u${i}`, ip: ipOf(i) }]);
+    expect(texts).toHaveLength(1);
+    expect(replies.filter(r => r.body.sent)).toHaveLength(1);
+    expect(replies.filter(r => r.code === 429)).toHaveLength(49);
+  });
+
+  it('texts one number at most 3 times in any 24 hours, however many accounts ask', async () => {
+    for (let i = 0; i < 24 * 4; i++) {
+      await sendCode(PHONE, { user: `u${i}`, ip: ipOf(i) });
+      later(15 * MINUTE - 1);
+    }
+    expect(texts).toHaveLength(3);
+  });
+
+  it('texts at most 5 codes a day for one account, even all at once', async () => {
+    await crowd(50, (i) => [number(i), { ip: ipOf(i) }]);
+    expect(texts).toHaveLength(5);
+  });
+
+  it.each([
+    ['account', 5, 24 * 60, (i) => [number(i), { ip: ipOf(i) }]],
+    ['IP address', 10, 60, (i) => [number(i), { user: `u${i}` }]],
+    ['everyone', 100, 24 * 60, (i) => [number(i), { user: `u${i}`, ip: ipOf(i) }]],
+  ])('frees a place for the %s limit exactly when its time is up, and not before', async (_name, max, minutes, request) => {
+    await crowd(max, request);
+    expect(texts).toHaveLength(max);
+    later(minutes * MINUTE - 1);
+    expect((await sendCode(...request(max))).code).toBe(429);
+    later(1);
+    expect((await sendCode(...request(max))).body.sent).toBe(true);
+  });
+
+  it('counts one number once, however it is typed', async () => {
+    const typed = ['8015550100', '(801) 555-0100', '+1 801.555.0100', '1-801-555-0100', PHONE];
+    await crowd(typed.length, (i) => [typed[i], { user: `u${i}`, ip: ipOf(i) }]);
+    expect(texts).toHaveLength(1);
+  });
+
+  it.each([
+    ['later addresses in the header', (i) => ({ ip: `203.0.113.1, ${ipOf(i)}` })],
+    ['headers the host does not set', (i) => ({ headers: { 'x-real-ip': ipOf(i), forwarded: `for=${ipOf(i)}` } })],
+  ])('cannot be avoided with %s', async (_name, request) => {
+    await crowd(20, (i) => [number(i), { user: `u${i}`, ...request(i) }]);
+    expect(texts).toHaveLength(10);
+  });
+
+  it('takes no place when texting is not set up', async () => {
+    useTwilio(false);
+    await sendCode();
+    expect(await redis.keys('*')).toEqual([]);
+  });
+
+  it('texts at most 10 codes an hour for one IP address, even all at once', async () => {
+    await crowd(50, (i) => [number(i), { user: `u${i}` }]);
+    expect(texts).toHaveLength(10);
+    later(60 * MINUTE);
+    expect((await sendCode(number(99), { user: 'u99' })).body.sent).toBe(true);
+  });
+
+  it('counts one IPv6 network as one address', async () => {
+    await crowd(30, (i) => [number(i), { user: `u${i}`, ip: i % 2 ? `2001:db8:0:1::${i.toString(16)}` : `2001:db8::1:0:0:0:${i.toString(16)}` }]);
+    expect(texts).toHaveLength(10);
+    await sendCode(number(99), { user: 'u99', ip: '2001:db8:0:2::1' });
+    expect(texts).toHaveLength(11);
+  });
+
+  it('shares one limit between callers with no IP address', async () => {
+    await crowd(20, (i) => [number(i), { user: `u${i}`, ip: '' }]);
+    expect(texts).toHaveLength(10);
+  });
+
+  it('stops at 100 codes a day in total, even all at once', async () => {
+    const replies = await crowd(150, (i) => [number(i), { user: `u${i}`, ip: ipOf(i) }]);
+    expect(texts).toHaveLength(100);
+    expect(replies.filter(r => r.body.reason === 'daily-cap')).toHaveLength(50);
+    expect(console.error).toHaveBeenCalledWith('[code-limit] daily cap reached for session-alerts');
+  });
+
+  it('keeps texting session alerts after the daily cap is reached or the limiter is down', async () => {
+    await signUp();
+    await crowd(150, (i) => [number(i), { user: `u${i}`, ip: ipOf(i) }]);
+    redisDown = () => { throw new Error('offline'); };
+    texts = [];
+    await runAlerts();
+    expect(texts).toHaveLength(1);
+  });
+
+  it('says when to try again, and a try at that time works', async () => {
+    await sendCode();
+    later(20 * 1000);
+    const refused = await sendCode();
+    expect(refused.code).toBe(429);
+    expect(refused.body).toMatchObject({ sent: false, reason: 'too-many-codes', retryAt: new Date(NOON.getTime() + MINUTE).toISOString() });
+    expect(refused.headers['Retry-After']).toBe('40');
+    vi.setSystemTime(new Date(refused.body.retryAt));
+    expect((await sendCode()).body.sent).toBe(true);
+  });
+
+  it('gives the longest wait when several limits are reached', async () => {
+    for (let i = 0; i < 3; i++) { await sendCode(); later(MINUTE); }
+    later(-MINUTE + 1000);
+    expect((await sendCode()).body.retryAt).toBe(new Date(NOON.getTime() + 24 * 60 * MINUTE).toISOString());
+  });
+
+  it('does not count refused requests', async () => {
+    await sendCode();
+    for (let i = 0; i < 30; i++) await sendCode();
+    later(MINUTE);
+    expect((await sendCode()).body.sent).toBe(true);
+  });
+
+  it('leaves the code already sent, and the confirmed number, alone when it refuses', async () => {
+    await sendCode();
+    const before = structuredClone(row);
+    await sendCode();
+    expect(row).toEqual(before);
+    expect((await verify(codeIn(texts[0]))).body).toEqual({ verified: true });
+  });
+
+  it.each([
+    ['is unreachable', () => { redisDown = () => { throw new Error('offline'); }; }],
+    ['answers with an error', () => { redisDown = () => json({ error: 'ERR max requests limit exceeded' }, 400); }],
+    ['answers with nonsense', () => { redisDown = () => json({ result: 'OK' }); }],
+    ['is not configured', () => vi.stubEnv('UPSTASH_REDIS_REST_URL', '')],
+  ])('refuses codes and saves nothing when the limiter %s', async (_name, arrange) => {
+    arrange();
+    const res = await sendCode();
+    expect(res.code).toBe(503);
+    expect(res.body).toMatchObject({ sent: false, reason: 'limit-unavailable' });
+    expect(texts).toHaveLength(0);
+    expect(row).toBeNull();
+  });
+
+  it('refuses codes when the limiter never answers', async () => {
+    redisDown = ({ signal }) => new Promise((_resolve, reject) => {
+      if (!signal) return; // would hang until the test times out
+      signal.addEventListener('abort', () => reject(signal.reason));
+    });
+    expect((await sendCode()).code).toBe(503);
+    expect(texts).toHaveLength(0);
+  }, 6000);
+
+  it('asks the limiter once when it fails, so one request never takes two places', async () => {
+    let asked = 0;
+    redisDown = () => { asked++; throw new Error('offline'); };
+    await sendCode();
+    expect(asked).toBe(1);
+  });
+
+  it("scrambles with the server's key, so the same number can't be looked up without it", async () => {
+    await sendCode();
+    const keys = await redis.keys('*');
+    await redis.flushall();
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'another-key');
+    await sendCode();
+    expect((await redis.keys('*')).filter(key => keys.includes(key))).toEqual([]);
+  });
+
+  it('gives Redis only scrambled phone numbers and IP addresses, each for at most 24 hours', async () => {
+    const DAY = 24 * 60 * MINUTE;
+    await sendCode();
+    const first = await redis.keys('*');
+    expect(first.length).toBeGreaterThan(0);
+    later(23 * 60 * MINUTE);
+    expect((await sendCode()).body.sent).toBe(true);
+    for (const key of await redis.keys('*')) {
+      expect(key + await redis.get(key)).not.toMatch(/8015550100|203\.0\.113/);
+      expect(await redis.pttl(key)).toBeGreaterThan(0);
+      expect(await redis.pttl(key)).toBeLessThanOrEqual(key.startsWith('code-limit:ip:') ? 60 * MINUTE : DAY);
+    }
+    later(60 * MINUTE);
+    const second = await redis.keys('code-limit:phone:*');
+    expect(second).toHaveLength(1);
+    expect(first).not.toContain(second[0]);
+  });
+
+  it.each([
+    ['Twilio rejects the number', () => { twilio = ({ To }) => json({ code: 21211, message: `The 'To' number ${To} is not a valid phone number.` }, 400); }],
+    ['Redis returns an error', () => { redisDown = () => json({ error: 'ERR' }, 400); }],
+  ])('logs no phone number, IP address or scrambled form when %s', async (_name, arrange) => {
+    arrange();
+    expect((await sendCode()).body.sent).toBe(false);
+    const logged = ['log', 'warn', 'error'].flatMap(level => console[level].mock.calls).map(args => args.map(String).join(' ')).join('\n');
+    expect(logged).not.toBe('');
+    expect(logged).not.toMatch(/8015550100|203\.0\.113|[0-9a-f]{64}/);
   });
 });

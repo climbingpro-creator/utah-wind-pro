@@ -13,8 +13,24 @@ const SEND_FAILURES = {
   'twilio-not-configured': "Text messages aren't turned on yet, so we didn't send a code or save your number. You can use push notifications instead.",
   'opted-out': 'This number replied STOP to our texts. Text START to that same conversation, then try again.',
   'consent-required': 'Tick the box to agree to texts first.',
+  'limit-unavailable': "We can't send codes right now, so we didn't save your number. Try again in a few minutes.",
   'sms-failed': "We couldn't send a code, and we didn't save your number. Check it and try again.",
 };
+
+// Rounded up, so a try at the time shown works.
+function retryTime(iso) {
+  const at = new Date(Math.ceil(new Date(iso).getTime() / 60_000) * 60_000);
+  const day = at.toDateString() === new Date().toDateString() ? 'today' : at.toLocaleDateString([], { weekday: 'long' });
+  return `${day} at ${at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+function sendFailure({ reason, retryAt, error }) {
+  if (retryAt) {
+    const why = reason === 'daily-cap' ? "We can't send any more codes for now." : 'Please wait before asking for another code.';
+    return `${why} You can try again ${retryTime(retryAt)}.`;
+  }
+  return SEND_FAILURES[reason] || error || SEND_FAILURES['sms-failed'];
+}
 
 const ALERT_TYPES = [
   { id: 'windThreshold', label: 'Wind Threshold Reached', desc: 'Alert when wind hits your target speed', icon: Wind, color: 'text-emerald-500' },
@@ -114,7 +130,7 @@ export default function SMSAlertSettings({ isOpen, onClose }) {
     setVerifyError(null);
     const reply = await callSmsVerify({ action: 'send-code', phone, consent: CONSENT_VERSION });
     if (reply.sent) setStep('verify');
-    else setVerifyError(SEND_FAILURES[reply.reason] || reply.error || SEND_FAILURES['sms-failed']);
+    else setVerifyError(sendFailure(reply));
     setVerifySending(false);
   };
 
