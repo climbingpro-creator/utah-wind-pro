@@ -4,12 +4,15 @@
  *   { action: "start", device: "<full device ID>" }
  *       → { token, code, expires_in }  The token works only after pairing.
  *   { action: "status" }  with  Authorization: Bearer <token>
- *       → { state: "waiting" | "paired" | "unknown" }
+ *       → { state: "waiting" | "paired" | "unknown", contacts, reason }
+ *       reason says why an alert can't reach anyone: "no_contacts" or
+ *       "texting_not_set_up". Null when it can.
  *
  * The rider finishes pairing by entering the code on the website, which calls
  * /api/garmin-link.
  */
 import { checkRateLimit } from './lib/redis.js';
+import { countContacts, textingConfigured } from './lib/emergencyTexts.js';
 import { lookupWatch, startPairing, PAIR_MINUTES } from './lib/watchTokens.js';
 
 export default async function handler(req, res) {
@@ -42,7 +45,10 @@ export default async function handler(req, res) {
         console.error('[watch-pair] status failed:', watch.error.message);
         return res.status(503).json({ error: 'Could not check this watch' });
       }
-      return res.status(200).json({ state: watch.state });
+      if (watch.state !== 'paired') return res.status(200).json({ state: watch.state });
+      const contacts = await countContacts(watch.userId);
+      const reason = !textingConfigured() ? 'texting_not_set_up' : contacts === 0 ? 'no_contacts' : null;
+      return res.status(200).json({ state: 'paired', contacts, reason });
     }
 
     return res.status(400).json({ error: 'action must be start or status' });

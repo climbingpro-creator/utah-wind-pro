@@ -110,3 +110,46 @@ export const watchState = async (token) => (await call('watch-pair', { auth: tok
 export const sendAlert = (auth, body = {}) => call('emergency-location', {
   auth, body: { ...POSITION, ts: 1, type: 'KITE_EMERGENCY', msg: 'Rider needs assistance', ...body },
 });
+
+// ── Contacts and texts ─────────────────────────────────────────
+
+export const contactsApi = (action, fields = {}, rider) => call('emergency-contacts', {
+  auth: rider && `login-${rider}`, body: { action, ...fields },
+});
+
+/** Stands in for Twilio. failWith(phone, code, httpStatus) makes a number fail; code undefined fixes it. */
+export function fakeTwilio() {
+  Object.assign(process.env, { TWILIO_ACCOUNT_SID: 'ACtest', TWILIO_AUTH_TOKEN: 'test', TWILIO_FROM_NUMBER: '+18005550100' });
+  const failures = new Map();
+  const texts = [];
+  net.extra = async (url, request) => {
+    if (url.href !== 'https://api.twilio.com/2010-04-01/Accounts/ACtest/Messages.json') return null;
+    const form = new URLSearchParams(await request.text());
+    const failure = failures.get(form.get('To'));
+    if (failure?.code === 'network') throw new TypeError('fetch failed');
+    if (failure) {
+      return reply(failure.http < 300
+        ? { sid: 'SMfailed', status: 'failed', error_code: failure.code }
+        : { code: failure.code, status: failure.http }, failure.http);
+    }
+    texts.push({ to: form.get('To'), from: form.get('From'), body: form.get('Body') });
+    return reply({ sid: `SM${texts.length}`, status: 'queued', error_code: null }, 201);
+  };
+  return {
+    texts,
+    failWith: (phone, code, http = 400) => (code === undefined ? failures.delete(phone) : failures.set(phone, { code, http })),
+  };
+}
+export function stopTwilio() {
+  for (const key of ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER']) delete process.env[key];
+}
+
+/** Adds a confirmed contact the way a rider and friend would. */
+export async function addContact(twilio, rider = 'ann', phone = '+18015550101') {
+  await contactsApi('name', { name: `${rider[0].toUpperCase()}${rider.slice(1)} Rider` }, rider);
+  const { token } = (await contactsApi('invite', {}, rider)).body;
+  await contactsApi('agree', { token, name: 'Sam', phone, agreed: true });
+  const code = twilio.texts.at(-1).body.match(/\b\d{6}\b/)[0];
+  const res = await contactsApi('confirm', { token, code });
+  assert.equal(res.code, 200, JSON.stringify(res.body));
+}

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Watch, X, Link2, Unlink, Check, AlertCircle, Loader } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
+import EmergencyContacts from './EmergencyContacts';
 
 export default function GarminLink({ isOpen, onClose }) {
   const { theme } = useTheme();
@@ -115,7 +116,7 @@ export default function GarminLink({ isOpen, onClose }) {
           <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-color)]">
             <div className="flex items-center gap-2">
               <Watch className="w-5 h-5 text-sky-500" />
-              <h2 className="text-base font-bold text-[var(--text-primary)]">Pair Garmin Watch</h2>
+              <h2 className="text-base font-bold text-[var(--text-primary)]">Watch &amp; Emergency Contacts</h2>
             </div>
             <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-[var(--bg-card-hover)] text-[var(--text-tertiary)]">
               <X className="w-5 h-5" />
@@ -251,6 +252,8 @@ export default function GarminLink({ isOpen, onClose }) {
                     {result.message}
                   </div>
                 )}
+
+                <EmergencyContacts token={session?.access_token} />
               </>
             )}
           </div>

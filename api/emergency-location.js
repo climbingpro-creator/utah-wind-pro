@@ -9,12 +9,15 @@
  * accepted. The watch shows "LOCATION SENT" on that reply and "NOT SENT - CALL
  * 911" on anything else, so never return it for a partial or assumed success.
  *
- * Rider contacts don't exist yet, so nobody can be notified and every valid
- * alert is stored and answered with 409.
+ * type "KITE_EMERGENCY_CANCEL" tells contacts the rider stopped the alert.
+ * fix: false means the watch lost GPS and this is its last good position.
  */
 import { getSupabase } from './lib/supabase.js';
 import { checkRateLimit } from './lib/redis.js';
 import { verifyRider } from './lib/watchTokens.js';
+import {
+  alertText, cancelText, riderNameForText, textCancelled, textContacts, textingConfigured,
+} from './lib/emergencyTexts.js';
 
 const ALLOWED_ORIGINS = [
   'https://utahwindfinder.com',
@@ -54,12 +57,20 @@ export default async function handler(req, res) {
     if (rider.error) return res.status(rider.status).json({ error: rider.error });
 
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-    if (!isValidPosition(body?.lat, body?.lon)) {
+    const cancelled = body?.type === 'KITE_EMERGENCY_CANCEL';
+    if (!cancelled && !isValidPosition(body?.lat, body?.lon)) {
       return res.status(400).json({ error: 'A valid lat and lon are required' });
     }
 
     const { limited } = await checkRateLimit(`alert:${rider.userId}`, { max: 30, window: '10 m' });
     if (limited) return res.status(429).json({ error: 'Too many alerts' });
+
+    if (cancelled) {
+      if (!textingConfigured()) return res.status(503).json({ status: 'not_sent', reason: 'texting_not_set_up' });
+      const { told, notified } = await textCancelled(rider.userId, cancelText({ rider: await riderNameForText(rider.userId) }));
+      const ok = notified === told;
+      return res.status(ok ? 200 : 502).json({ status: ok ? 'cancelled' : 'not_sent', contacts_told: notified, contacts_total: told });
+    }
 
     const { error: dbErr } = await getSupabase()
       .from('emergency_alerts')
@@ -73,13 +84,21 @@ export default async function handler(req, res) {
       });
     if (dbErr) console.error('[emergency] DB error:', dbErr.message);
 
-    return res.status(409).json({
-      status: 'not_sent',
-      reason: 'no_contacts',
-      stored: !dbErr,
-      contacts_accepted: 0,
-      contacts_total: 0,
+    const answer = (code, status, reason, { accepted = 0, total = 0 } = {}) => res.status(code).json({
+      status, ...(reason && { reason }), stored: !dbErr, contacts_accepted: accepted, contacts_total: total,
     });
+    if (!textingConfigured()) return answer(503, 'not_sent', 'texting_not_set_up');
+
+    const counts = await textContacts(rider.userId, alertText({
+      rider: await riderNameForText(rider.userId),
+      lat: body.lat,
+      lon: body.lon,
+      currentFix: body.fix !== false,
+      isUpdate: body.type === 'KITE_EMERGENCY_UPDATE',
+    }));
+    if (counts.total === 0) return answer(409, 'not_sent', 'no_contacts');
+    if (counts.accepted === 0) return answer(502, 'not_sent', 'texts_not_accepted', counts);
+    return answer(200, 'armed_and_sent', null, counts);
   } catch (err) {
     console.error('[emergency]', err.message);
     return res.status(500).json({ error: 'Alert failed' });

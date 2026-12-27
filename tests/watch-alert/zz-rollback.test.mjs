@@ -20,7 +20,7 @@ test('every migration has a rollback that works with data in place, and can be a
 
   for (const file of [...migrations].reverse()) sqlFile(dir('rollbacks') + file.replace(/\.sql$/, '.down.sql'));
   const rolledBack = shape();
-  assert.ok(!rolledBack.some((line) => line.startsWith('watch_tokens')));
+  assert.ok(!rolledBack.some((line) => line.startsWith('watch_tokens') || line.startsWith('emergency_contacts')));
   assert.ok(rolledBack.includes('policy garmin_devices Users can link devices'));
   assert.equal(sql('SELECT count(*) FROM garmin_devices')[0], '1', 'session links survive');
   assert.equal(sql("SELECT relrowsecurity FROM pg_class WHERE relname = 'emergency_alerts'")[0], 't');

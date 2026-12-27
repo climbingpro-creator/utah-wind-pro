@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEVICE, net, pairWatch, POSITION, reset, RIDERS, sendAlert, sql, startPairing } from './harness.mjs';
+import { DEVICE, fakeTwilio, net, pairWatch, POSITION, reset, RIDERS, sendAlert, sql, startPairing, stopTwilio } from './harness.mjs';
 
 beforeEach(reset);
-afterEach(() => assert.deepEqual(net.unexpected, []));
+afterEach(() => { stopTwilio(); assert.deepEqual(net.unexpected, []); });
 
 const stored = () => Number(sql('SELECT count(*) FROM emergency_alerts')[0]);
 
@@ -31,6 +31,7 @@ test('impossible positions are refused', async () => {
 });
 
 test('with nobody to notify, the reply is an error and never says sent', async () => {
+  fakeTwilio();
   const token = await pairWatch();
   const res = await sendAlert(token);
   assert.equal(res.code, 409);

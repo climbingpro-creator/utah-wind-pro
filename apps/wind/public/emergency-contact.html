@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>Become an Emergency Contact - LiftForecast</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #e2e8f0; line-height: 1.6; padding: 2rem 1rem; }
+    .container { max-width: 560px; margin: 0 auto; }
+    h1 { color: #06b6d4; font-size: 1.6rem; line-height: 1.3; margin-bottom: 0.75rem; }
+    h2 { color: #22d3ee; font-size: 1.1rem; margin-top: 2rem; margin-bottom: 0.5rem; }
+    p, li { color: #cbd5e1; margin-bottom: 0.6rem; }
+    ul { padding-left: 1.25rem; }
+    a { color: #06b6d4; }
+    strong { color: #f1f5f9; }
+    [hidden] { display: none !important; }
+    form { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 1.25rem; margin-top: 1.25rem; }
+    label { display: block; font-size: 0.9rem; color: #cbd5e1; margin-bottom: 1rem; }
+    input:not([type=checkbox]) { display: block; width: 100%; margin-top: 0.25rem; padding: 0.7rem; font-size: 1rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; }
+    .agree { display: flex; gap: 0.75rem; align-items: flex-start; }
+    .agree input { width: 1.25rem; height: 1.25rem; flex: none; margin-top: 0.15rem; }
+    button { width: 100%; padding: 0.8rem; font-size: 1rem; font-weight: 700; border: 0; border-radius: 8px; background: #0891b2; color: #fff; cursor: pointer; }
+    button:disabled { background: #475569; cursor: default; }
+    button.plain { background: none; color: #06b6d4; font-weight: 400; margin-top: 0.5rem; }
+    :focus-visible { outline: 2px solid #22d3ee; outline-offset: 2px; }
+    #message { margin-top: 1rem; padding: 0.8rem 1rem; border-radius: 8px; background: #7f1d1d; color: #fff; }
+    #done { margin-top: 1.25rem; padding: 1.25rem; border-radius: 12px; background: #064e3b; }
+    #done p { color: #fff; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1 id="title">Become an emergency contact</h1>
+    <p>A rider who uses LiftForecast can send an emergency alert from their watch. If you agree, we text you when they do.</p>
+
+    <form id="agree" hidden>
+      <label>Your name <input name="name" autocomplete="name" maxlength="40" required></label>
+      <label>Your mobile number (US or Canada) <input name="phone" type="tel" autocomplete="tel" maxlength="20" required></label>
+      <label class="agree"><input name="agreed" type="checkbox" required> <span id="consent"></span></label>
+      <button>Agree and text me a code</button>
+    </form>
+
+    <form id="confirm" hidden>
+      <p>We texted a 6-digit code to <strong id="sent-to"></strong>. Enter it to finish.</p>
+      <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required></label>
+      <button>Finish</button>
+      <button type="button" class="plain" id="back">Change number or send a new code</button>
+    </form>
+
+    <div id="done" role="status" hidden><p></p></div>
+    <p id="message" role="alert" hidden></p>
+    <noscript><p>Turn on JavaScript to use this page.</p></noscript>
+
+    <h2>What you are agreeing to</h2>
+    <ul>
+      <li><strong>Who texts you:</strong> LiftForecast, run by Arcadia INC.</li>
+      <li><strong>What about:</strong> an emergency alert from the rider who sent you this link, with their name, location and the time, and a text if they stop the alert. Nothing else, and no marketing.</li>
+      <li><strong>How often:</strong> only when they send an alert. One text at once, then up to one every 5 minutes until it is stopped. Message and data rates may apply.</li>
+      <li><strong>How to stop:</strong> reply <strong>STOP</strong> to any text. That stops every text from LiftForecast to your number. Reply <strong>HELP</strong> for help, or email <a href="mailto:tyler@aspenearth.com">tyler@aspenearth.com</a>.</li>
+      <li><strong>It is your choice.</strong> You don't have to agree to buy or use anything.</li>
+      <li><strong>This is not a 911 service.</strong> Nobody at LiftForecast watches these alerts, and texts can be late or not arrive. If you get one, call the rider. If they don't answer, call 911.</li>
+    </ul>
+    <p>We keep your name, number and agreement so we can text you, and don't share them for marketing. See our <a href="/privacy.html">Privacy Policy</a> and <a href="/terms.html">Terms</a>.</p>
+  </div>
+
+  <script>
+    // The token is after the # so it never reaches a server log.
+    const token = location.hash.slice(1);
+    const $ = (id) => document.getElementById(id);
+    let rider = 'this rider';
+
+    function show(id) {
+      for (const part of ['agree', 'confirm', 'done']) $(part).hidden = part !== id;
+    }
+    function say(message) {
+      $('message').textContent = message;
+      $('message').hidden = !message;
+    }
+    async function ask(action, fields) {
+      const resp = await fetch('/api/emergency-contacts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, token, ...fields }),
+      }).catch(() => null);
+      const data = await resp?.json().catch(() => null);
+      if (!data) return { error: 'No connection. Please try again.' };
+      return data;
+    }
+    function onSubmit(id, handler) {
+      $(id).addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = $(id).querySelector('button');
+        button.disabled = true;
+        say('');
+        await handler($(id).elements);
+        button.disabled = false;
+      });
+    }
+
+    onSubmit('agree', async ({ name, phone, agreed }) => {
+      const result = await ask('agree', { name: name.value, phone: phone.value, agreed: agreed.checked });
+      if (result.error) return say(result.error);
+      $('sent-to').textContent = phone.value;
+      show('confirm');
+      $('confirm').elements.code.focus();
+    });
+    onSubmit('confirm', async ({ code }) => {
+      const result = await ask('confirm', { code: code.value });
+      if (result.error) return say(result.error);
+      $('done').firstElementChild.textContent = `Done. You are now an emergency contact for ${rider}. Save the number that texted you, so you recognize it.`;
+      show('done');
+    });
+    $('back').addEventListener('click', () => { say(''); $('confirm').reset(); show('agree'); });
+
+    (async () => {
+      if (!token) return say('This page needs the full link from the rider. Ask them to send it again.');
+      const invite = await ask('view');
+      if (invite.error) return say(invite.error);
+      rider = invite.rider_name;
+      $('title').textContent = `Become ${rider}'s emergency contact`;
+      $('consent').textContent = invite.consent_text;
+      show('agree');
+    })();
+  </script>
+</body>
+</html>
