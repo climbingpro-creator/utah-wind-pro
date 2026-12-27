@@ -138,13 +138,17 @@ class EmergencyView extends WatchUi.View {
         return ds != null && (ds.phoneConnected || ds.connectionAvailable);
     }
 
-    //! Draws the failure headline in the largest font that fits a round screen.
     hidden function _drawNotSentHeadline(dc as Graphics.Dc, y as Lang.Number) as Void {
-        var text = "NOT SENT - CALL 911";
+        _drawRedFit(dc, y, "NOT SENT - CALL 911");
+    }
+
+    //! Draws red text in the largest font that fits. A round screen is only 83%
+    //! as wide at 22% of its height, the highest this is drawn.
+    hidden function _drawRedFit(dc as Graphics.Dc, y as Lang.Number, text as Lang.String) as Void {
         var fonts = [Graphics.FONT_MEDIUM, Graphics.FONT_SMALL, Graphics.FONT_TINY] as Lang.Array<Graphics.FontDefinition>;
         var font = Graphics.FONT_XTINY;
         for (var i = 0; i < fonts.size(); i++) {
-            if (dc.getTextWidthInPixels(text, fonts[i]) <= dc.getWidth() * 88 / 100) {
+            if (dc.getTextWidthInPixels(text, fonts[i]) <= dc.getWidth() * 78 / 100) {
                 font = fonts[i];
                 break;
             }
@@ -181,9 +185,7 @@ class EmergencyView extends WatchUi.View {
         var instruction = "to arm location alert";
         if (problem != null) {
             instruction = _link.getToken() == null ? "SELECT = get pairing code" : "See liftforecast.com";
-            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(cx, H * 30 / 100, Graphics.FONT_TINY,
-                problem, Graphics.TEXT_JUSTIFY_CENTER);
+            _drawRedFit(dc, H * 30 / 100, problem);
         } else {
             dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
             dc.drawText(cx, H * 30 / 100, Graphics.FONT_MEDIUM,
@@ -365,9 +367,7 @@ class EmergencyView extends WatchUi.View {
         }
 
         if (_stopFailed) {
-            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(cx, H * 35 / 100, Graphics.FONT_TINY,
-                "CONTACTS NOT TOLD", Graphics.TEXT_JUSTIFY_CENTER);
+            _drawRedFit(dc, H * 35 / 100, "CONTACTS NOT TOLD");
             dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
             dc.drawText(cx, H * 48 / 100, Graphics.FONT_XTINY,
                 _failReason, Graphics.TEXT_JUSTIFY_CENTER);

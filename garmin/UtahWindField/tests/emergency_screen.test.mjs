@@ -64,6 +64,9 @@ function toJs(source) {
 
 const PAIRED = { state: 'paired', contacts: 2, reason: null };
 
+const FONT_WIDTHS = { FONT_MEDIUM: 17, FONT_SMALL: 14, FONT_TINY: 12, FONT_XTINY: 9 };
+const textWidth = (text, font) => text.length * FONT_WIDTHS[font];
+
 /** `link` is the server's answer to the first check; null leaves it unanswered. */
 function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_test', link = PAIRED, storage = {} } = {}) {
   const env = {
@@ -180,7 +183,7 @@ function loadApp({ accuracy = 4, phone = true, connection = phone, token = 'wt_t
     color: null,
     getWidth: () => 260,
     getHeight: () => 260,
-    getTextWidthInPixels: (text, font) => text.length * ({ FONT_MEDIUM: 17, FONT_SMALL: 14, FONT_TINY: 12 }[font] ?? 9),
+    getTextWidthInPixels: textWidth,
     setColor(color) { this.color = color; },
     clear() { env.drawn = []; },
     fillRectangle() {},
@@ -417,6 +420,30 @@ if (process.argv.includes('--report')) {
     assert.ok(has(app.screen(), SUCCESS_HEADLINE));
   });
 
+  test('an update that gets no reply within 30 seconds replaces LOCATION SENT', () => {
+    const app = loadApp();
+    app.armAndSend().reply(200, ACCEPTED);
+    app.wait(60);
+    assert.equal(app.alerts().length, 2);
+    app.wait(29);
+    assert.ok(has(app.screen(), SUCCESS_HEADLINE));
+    app.wait(1);
+    assert.ok(hasRed(app.screen(), FAILURE_HEADLINE));
+    assert.ok(!has(app.screen(), SUCCESS_HEADLINE));
+  });
+
+  test('SELECT sends nothing extra while an alert is running', () => {
+    const app = loadApp();
+    const request = app.armAndSend();
+    app.delegate.onSelect();
+    request.reply(500);
+    app.delegate.onSelect();
+    app.wait(60);
+    app.alerts().at(-1).reply(200, ACCEPTED);
+    app.delegate.onSelect();
+    assert.equal(app.alerts().length, 2);
+  });
+
   test('a failed update after an accepted alert is shown as not sent', () => {
     const app = loadApp();
     app.armAndSend().reply(200, ACCEPTED);
@@ -511,10 +538,26 @@ if (process.argv.includes('--report')) {
     assert.deepEqual(lines(alone), ['SEND LOCATION', `!${FAILURE_HEADLINE}`, 'No emergency contacts', "Alert can't be armed", NOT_PLB]);
   });
 
-  test('NOT SENT uses the largest font that fits a round screen', () => {
-    const app = loadApp();
-    app.armAndSend().reply(500);
-    assert.equal(app.screen().find((d) => d.text === FAILURE_HEADLINE).font, 'FONT_TINY');
+  test('red warnings use the largest font that fits inside a round screen', () => {
+    const failed = loadApp();
+    failed.armAndSend().reply(500);
+    const refused = loadApp({ accuracy: 0 });
+    refused.screen();
+    refused.delegate.onSelect();
+    const alone = loadApp({ link: { ...PAIRED, reason: 'no_contacts' } });
+    const untold = loadApp();
+    untold.armAndSend().reply(200, ACCEPTED);
+    untold.delegate.onBack();
+    untold.alerts().at(-1).reply(502);
+
+    for (const [app, text] of [[failed, FAILURE_HEADLINE], [refused, FAILURE_HEADLINE], [alone, 'No emergency contacts'], [untold, 'CONTACTS NOT TOLD']]) {
+      const { y, font } = app.screen().find((d) => d.text === text && d.color === 'COLOR_RED');
+      const roundWidth = 2 * Math.sqrt(130 ** 2 - (130 - y) ** 2);
+      assert.ok(textWidth(text, font) <= roundWidth, `${text} in ${font} at ${y}`);
+      const fonts = Object.keys(FONT_WIDTHS);
+      const larger = fonts[fonts.indexOf(font) - 1];
+      assert.ok(!larger || textWidth(text, larger) > 260 * 0.78, `${text} could use ${larger}`);
+    }
   });
 
   test('a second alert starts from the beginning', () => {
