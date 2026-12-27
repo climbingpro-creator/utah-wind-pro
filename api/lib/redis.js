@@ -99,30 +99,31 @@ export function toMountainHour(date) {
 
 // ── Rate Limiting (@upstash/redis SDK) ─────────────────────────
 
-let _rateLimiter = null;
+const _rateLimiters = new Map();
 
-function getRateLimiter() {
-  if (_rateLimiter) return _rateLimiter;
+function getRateLimiter(max, window) {
+  const key = `${max}/${window}`;
+  if (_rateLimiters.has(key)) return _rateLimiters.get(key);
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token) return null;
 
-  const redis = new Redis({ url, token });
-
-  _rateLimiter = new Ratelimit({
-    redis,
-    limiter: Ratelimit.slidingWindow(60, '10 s'),
+  const limiter = new Ratelimit({
+    redis: new Redis({ url, token }),
+    limiter: Ratelimit.slidingWindow(max, window),
     prefix: 'rl:api',
   });
-  return _rateLimiter;
+  _rateLimiters.set(key, limiter);
+  return limiter;
 }
 
 /**
  * Check rate limit for a given identifier (typically client IP).
- * Returns { limited: false } if ratelimit is not configured.
+ * Returns { limited: false } if ratelimit is not configured or unreachable
+ * (the SDK gives up after 5 seconds), so an outage never blocks a request.
  */
-export async function checkRateLimit(identifier) {
-  const limiter = getRateLimiter();
+export async function checkRateLimit(identifier, { max = 60, window = '10 s' } = {}) {
+  const limiter = getRateLimiter(max, window);
   if (!limiter) return { limited: false };
   try {
     const result = await limiter.limit(identifier);

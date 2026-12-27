@@ -2,12 +2,19 @@
  * POST /api/emergency-location
  *
  * Called by EmergencyView.mc on the Garmin watch.
- * Logs the alert to Supabase and (when configured) sends an SMS
- * to the rider's emergency contacts via Twilio.
- *
  * Body: { lat, lon, ts, type, msg }
+ * Requires a paired watch's token (see watch-pair.js) or a website login.
+ *
+ * Replies 200 with status "armed_and_sent" only when a contact's text was
+ * accepted. The watch shows "LOCATION SENT" on that reply and "NOT SENT - CALL
+ * 911" on anything else, so never return it for a partial or assumed success.
+ *
+ * Rider contacts don't exist yet, so nobody can be notified and every valid
+ * alert is stored and answered with 409.
  */
-import { getSupabase, verifyAuth } from './lib/supabase.js';
+import { getSupabase } from './lib/supabase.js';
+import { checkRateLimit } from './lib/redis.js';
+import { verifyRider } from './lib/watchTokens.js';
 
 const ALLOWED_ORIGINS = [
   'https://utahwindfinder.com',
@@ -28,79 +35,53 @@ function setCorsHeaders(req, res) {
   res.setHeader('Access-Control-Allow-Credentials', 'true');
 }
 
+function isValidPosition(lat, lon) {
+  return Number.isFinite(lat) && Number.isFinite(lon)
+    && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+    && !(lat === 0 && lon === 0); // what the watch holds before its first GPS fix
+}
+
+const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : null);
+
 export default async function handler(req, res) {
   setCorsHeaders(req, res);
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
-  const auth = await verifyAuth(req);
-  if (auth.error) {
-    return res.status(auth.status || 401).json({ error: auth.error });
-  }
-
   try {
-    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-    const lat = body?.lat;
-    const lon = body?.lon;
+    const rider = await verifyRider(req);
+    if (rider.error) return res.status(rider.status).json({ error: rider.error });
 
-    if (lat == null || lon == null) {
-      return res.status(400).json({ error: 'lat and lon are required' });
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+    if (!isValidPosition(body?.lat, body?.lon)) {
+      return res.status(400).json({ error: 'A valid lat and lon are required' });
     }
 
-    const supabase = getSupabase();
+    const { limited } = await checkRateLimit(`alert:${rider.userId}`, { max: 30, window: '10 m' });
+    if (limited) return res.status(429).json({ error: 'Too many alerts' });
 
-    // Log to DB
-    const { error: dbErr } = await supabase
+    const { error: dbErr } = await getSupabase()
       .from('emergency_alerts')
       .insert({
-        device_id:  body.device || null,
-        latitude:   lat,
-        longitude:  lon,
-        alert_type: body.type || 'KITE_EMERGENCY',
-        message:    body.msg || null,
+        user_id:    rider.userId,
+        device_id:  rider.deviceId,
+        latitude:   body.lat,
+        longitude:  body.lon,
+        alert_type: text(body.type, 40) || 'KITE_EMERGENCY',
+        message:    text(body.msg, 200),
       });
+    if (dbErr) console.error('[emergency] DB error:', dbErr.message);
 
-    if (dbErr) {
-      console.error('[emergency] DB error:', dbErr.message);
-    }
-
-    // Twilio SMS integration (when env vars are configured)
-    const twilioSid    = process.env.TWILIO_ACCOUNT_SID;
-    const twilioToken  = process.env.TWILIO_AUTH_TOKEN;
-    const twilioFrom   = process.env.TWILIO_FROM_NUMBER;
-    const emergencyTo  = process.env.EMERGENCY_CONTACT_NUMBERS;
-
-    if (twilioSid && twilioToken && twilioFrom && emergencyTo) {
-      const mapsUrl = `https://maps.google.com/maps?q=${lat},${lon}`;
-      const smsBody = `EMERGENCY: Rider needs assistance at ${lat.toFixed(5)}, ${lon.toFixed(5)}. Map: ${mapsUrl}`;
-
-      const numbers = emergencyTo.split(',').map(n => n.trim()).filter(Boolean);
-      const auth = Buffer.from(`${twilioSid}:${twilioToken}`).toString('base64');
-
-      await Promise.allSettled(numbers.map(async (to) => {
-        try {
-          await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twilioSid}/Messages.json`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Basic ${auth}`,
-              'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: new URLSearchParams({ To: to, From: twilioFrom, Body: smsBody }),
-          });
-        } catch (err) {
-          console.error(`[emergency] SMS to ${to} failed:`, err.message);
-        }
-      }));
-    } else {
-      console.warn('[emergency] Twilio not configured — SMS skipped');
-    }
-
-    return res.status(200).json({
-      status: 'armed_and_sent',
-      msg: 'Location received. Contacts alerted.',
+    return res.status(409).json({
+      status: 'not_sent',
+      reason: 'no_contacts',
+      stored: !dbErr,
+      contacts_accepted: 0,
+      contacts_total: 0,
     });
   } catch (err) {
     console.error('[emergency]', err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Alert failed' });
   }
 }

@@ -1,5 +1,6 @@
 -- UtahWindFinder Supabase Schema
--- Run this in your Supabase SQL Editor to set up the database.
+-- Run this in your Supabase SQL Editor to set up the database, then run each
+-- file in supabase/migrations in name order.
 
 -- ── User Preferences ────────────────────────────────────────────
 
