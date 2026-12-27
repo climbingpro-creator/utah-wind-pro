@@ -114,6 +114,17 @@ export default function EmergencyContacts({ token }) {
             </div>
           </div>
 
+          {link ? (
+            <div className="space-y-2">
+              <label htmlFor="invite-link" className="text-[11px] text-[var(--text-tertiary)] block">Send this link to one person. It works once and expires in 7 days.</label>
+              <input id="invite-link" readOnly value={link} onFocus={(e) => e.target.select()} className={inputClass} />
+              <button onClick={share} className={`${buttonClass} w-full flex items-center justify-center gap-2`}><Share2 className="w-4 h-4" />Share link</button>
+              <button onClick={() => setLink(null)} className="w-full py-1 text-xs text-[var(--text-tertiary)]">Done</button>
+            </div>
+          ) : contacts.length < 3 && (
+            <button onClick={createInvite} disabled={busy || !data.rider_name || !data.texting_ready} className={`${buttonClass} w-full`}>Invite a contact</button>
+          )}
+
           {contacts.map((c) => (
             <div key={c.id} className="flex items-center justify-between p-3 rounded-lg border border-[var(--border-color)]">
               <div className="flex items-center gap-2">
@@ -128,17 +139,6 @@ export default function EmergencyContacts({ token }) {
               </button>
             </div>
           ))}
-
-          {link ? (
-            <div className="space-y-2">
-              <label htmlFor="invite-link" className="text-[11px] text-[var(--text-tertiary)] block">Send this link to one person. It works once and expires in 7 days.</label>
-              <input id="invite-link" readOnly value={link} onFocus={(e) => e.target.select()} className={inputClass} />
-              <button onClick={share} className={`${buttonClass} w-full flex items-center justify-center gap-2`}><Share2 className="w-4 h-4" />Share link</button>
-              <button onClick={() => setLink(null)} className="w-full py-1 text-xs text-[var(--text-tertiary)]">Done</button>
-            </div>
-          ) : contacts.length < 3 && (
-            <button onClick={createInvite} disabled={busy || !data.rider_name || !data.texting_ready} className={`${buttonClass} w-full`}>Invite a contact</button>
-          )}
         </>
       )}
 
