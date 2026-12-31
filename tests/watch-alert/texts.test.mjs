@@ -209,6 +209,87 @@ test('an alert stopped while its text is still going out does not hold back the 
   assert.deepEqual(twilio.texts.map((t) => /stopped/.test(t.body)), [false, true, false]);
 });
 
+/** Holds texts to this phone that match, before they go out. Await reached, then call release. */
+function holdText(phone, pattern) {
+  const respond = net.extra;
+  let release;
+  let arrived;
+  const held = new Promise((resolve) => { release = resolve; });
+  const reached = new Promise((resolve) => { arrived = resolve; });
+  net.extra = async (url, request) => {
+    const form = new URLSearchParams(await request.clone().text());
+    if (form.get('To') === phone && pattern.test(form.get('Body'))) { arrived(); await held; }
+    return respond(url, request);
+  };
+  return { reached, release };
+}
+const update = () => sendAlert(watch, { type: 'KITE_EMERGENCY_UPDATE' });
+const kinds = (phone) => twilio.texts.filter((t) => t.to === phone).map((t) => (/stopped/.test(t.body) ? 'stopped' : 'help'));
+
+for (const [name, failure, stopCode] of [['slow', undefined, 200], ['slow and never answered', 'no answer', 502]]) {
+  test(`a stop text that is ${name} does not stay the newest after the rider sends again`, async () => {
+    await contacts(SAM, KIM);
+    await sendAlert(watch);
+    const stop = holdText(SAM, /stopped/);
+    const stopping = cancel();
+    await stop.reached;
+    while (kinds(KIM).length < 2) await new Promise((resolve) => { setTimeout(resolve, 5); });
+    assert.equal((await sendAlert(watch)).code, 200);
+    twilio.failWith(SAM, failure);
+    stop.release();
+    assert.equal((await stopping).code, stopCode);
+    twilio.failWith(SAM, undefined);
+    assert.deepEqual(kinds(SAM), ['help', 'help', 'stopped']);
+
+    for (let i = 0; i < 4; i++) {
+      const { code, body } = await update();
+      assert.deepEqual([code, body.contacts_accepted], [200, 2]);
+      later(1);
+    }
+    assert.deepEqual(kinds(SAM), ['help', 'help', 'stopped', 'help'], 'corrected once, then the 5 minutes hold');
+    assert.deepEqual(kinds(KIM), ['help', 'stopped', 'help'], 'Kim was in the right order, so she gets no extra text');
+    later(11);
+    assert.equal((await cancel()).body.contacts_told, 2, 'both still hear when the alert really stops');
+  });
+}
+
+for (const [name, failure] of [['accepted', undefined], ['never answered', 'no answer']]) {
+  test(`a new alert still being sent when the stop text goes out, then ${name}, is repeated at once`, async () => {
+    await contacts(SAM);
+    await sendAlert(watch);
+    const stop = holdText(SAM, /stopped/);
+    const stopping = cancel();
+    await stop.reached;
+    const help = holdText(SAM, /needs help/);
+    const sending = sendAlert(watch);
+    await help.reached;
+    stop.release();
+    assert.equal((await stopping).code, 200);
+    twilio.failWith(SAM, failure);
+    help.release();
+    assert.equal((await sending).code, failure ? 502 : 200);
+    twilio.failWith(SAM, undefined);
+    assert.deepEqual(sql('SELECT told FROM emergency_contacts'), ['t'], 'a stop now would still reach them');
+    assert.equal((await update()).code, 200);
+    assert.deepEqual(kinds(SAM), ['help', 'stopped', 'help', 'help']);
+  });
+}
+
+test('a refused stop text does not cause an extra alert text', async () => {
+  await contacts(SAM);
+  await sendAlert(watch);
+  const stop = holdText(SAM, /stopped/);
+  const stopping = cancel();
+  await stop.reached;
+  await sendAlert(watch);
+  twilio.failWith(SAM, null, 500);
+  stop.release();
+  assert.equal((await stopping).code, 502);
+  twilio.failWith(SAM, undefined);
+  assert.equal((await update()).code, 200);
+  assert.deepEqual(kinds(SAM), ['help', 'help']);
+});
+
 test('counts only the contacts whose text was accepted', async () => {
   await contacts(SAM, KIM);
   twilio.failWith(KIM, 21211);
@@ -286,6 +367,15 @@ test('stopping tells the contacts who were alerted, once, and a new alert texts 
   assert.equal(twilio.texts.length, 3);
   later(11);
   assert.equal((await cancel()).code, 200);
+});
+
+test('a contact who was told it stopped is not told again later', async () => {
+  await contacts(SAM);
+  await sendAlert(watch);
+  await cancel();
+  later(11);
+  assert.deepEqual((await cancel()).body, { status: 'cancelled', contacts_told: 0, contacts_total: 0 });
+  assert.equal(twilio.texts.length, 2);
 });
 
 test('a failed stop text says so and can be tried again', async () => {

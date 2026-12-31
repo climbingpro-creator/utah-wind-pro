@@ -208,6 +208,14 @@ export async function textCancelled(userId, message) {
 
   const results = await Promise.all(due.map(async (contact) => {
     const { accepted, unanswered } = await sendAndRecord(contact, 'cancel', message);
+    if (accepted || unanswered) {
+      // The claim above made this contact idle. If they aren't now, the rider sent
+      // again meanwhile and "stopped" may be their newest text, so the next alert
+      // corrects it at once. At most one extra text per stop.
+      const { error: dueError } = await supabase.from('emergency_contacts')
+        .update({ text_state: 'idle', told: true }).eq('id', contact.id).neq('text_state', 'idle');
+      if (dueError) console.error('[emergency-text] contact not made due again:', dueError.message);
+    }
     if (!accepted) {
       // An unanswered one may have gone out, so it keeps its 10 minutes.
       await supabase.from('emergency_contacts')
