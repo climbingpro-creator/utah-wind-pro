@@ -22,14 +22,15 @@ if (VAPID_PUBLIC && VAPID_PRIVATE) {
  * @param {object}  [opts.pushSub]  - Web push subscription JSON
  * @param {string}  opts.spotName   - Human-readable spot name
  * @param {string}  opts.message    - Pre-formatted alert body
- * @returns {Promise<{ method: 'sms'|'push'|'none', success: boolean, reason?: string }>} `reason` is why the text failed
+ * @returns {Promise<{ method: 'sms'|'push'|'none', success: boolean, reason?: string, unanswered?: boolean }>}
+ *   `reason` is why the text failed; `unanswered` is described at trySms()
  */
 export async function sendSessionAlert({ phone, pushSub, spotName, message }) {
-  let reason;
+  let failedText;
   if (phone) {
     const result = await trySms(phone, `${message} Reply STOP to opt out.`);
     if (result.success) return result;
-    reason = result.reason;
+    failedText = result;
   }
 
   if (pushSub) {
@@ -37,7 +38,7 @@ export async function sendSessionAlert({ phone, pushSub, spotName, message }) {
     if (result.success) return result;
   }
 
-  return { method: 'none', success: false, reason };
+  return { method: 'none', success: false, reason: failedText?.reason, unanswered: failedText?.unanswered };
 }
 
 /**
@@ -51,12 +52,17 @@ export function formatAlertMessage({ peakSpeed, discipline, spotName, dayLabel, 
 
 const TWILIO_OPTED_OUT = 21610;
 const TEXT_TIMEOUT_MS = 8000;
+const GATEWAY_ERRORS = [502, 504]; // a gateway can't know whether Twilio took the text
+const NEVER_CONNECTED = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'];
 
 export function isSmsConfigured() {
   return !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER);
 }
 
-/** `success` means Twilio accepted the text, not that it was delivered. */
+/**
+ * `success` means Twilio accepted the text, not that it was delivered.
+ * `unanswered` means it may have gone out, but nothing proves it.
+ */
 export async function trySms(phone, body) {
   const sid  = process.env.TWILIO_ACCOUNT_SID;
   const tok  = process.env.TWILIO_AUTH_TOKEN;
@@ -67,9 +73,10 @@ export async function trySms(phone, body) {
     return { method: 'sms', success: false, reason: 'twilio-not-configured' };
   }
 
+  let resp;
   try {
     const auth = Buffer.from(`${sid}:${tok}`).toString('base64');
-    const resp = await fetch(
+    resp = await fetch(
       `https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`,
       {
         method: 'POST',
@@ -88,13 +95,14 @@ export async function trySms(phone, body) {
       // Twilio's message can include the phone number, so log only its code.
       console.error(`[sendSessionAlert] Twilio ${resp.status}, code ${code}`);
       const optedOut = code === TWILIO_OPTED_OUT;
-      return { method: 'sms', success: false, reason: optedOut ? 'opted-out' : 'sms-failed' };
+      return { method: 'sms', success: false, reason: optedOut ? 'opted-out' : 'sms-failed', unanswered: GATEWAY_ERRORS.includes(resp.status) };
     }
 
     return { method: 'sms', success: true };
   } catch (err) {
     console.error('[sendSessionAlert] SMS error:', err.message);
-    return { method: 'sms', success: false, reason: err.name === 'TimeoutError' ? 'timeout' : 'sms-failed' };
+    const refused = resp ? !GATEWAY_ERRORS.includes(resp.status) : NEVER_CONNECTED.includes(err.cause?.code);
+    return { method: 'sms', success: false, reason: err.name === 'TimeoutError' ? 'timeout' : 'sms-failed', unanswered: !refused };
   }
 }
 

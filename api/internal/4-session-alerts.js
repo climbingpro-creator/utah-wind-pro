@@ -11,7 +11,8 @@
  *   4. Anti-spam: skip if already notified about same window within 6h
  *   5. Dispatch via SMS (confirmed numbers only) or web push, unless the
  *      rider paused alerts or is in quiet hours
- *   6. Update last_notified_at + last_window_fingerprint
+ *   6. Update last_notified_at + last_window_fingerprint, also when Twilio never
+ *      answered: that text may have gone out, so it isn't sent again
  */
 
 import { getSupabase } from '../lib/supabase.js';
@@ -22,10 +23,14 @@ import { confirmedPhone, inQuietHours } from '../lib/smsConsent.js';
 import { LAKE_TO_GRID } from '../lib/nwsForecast.js';
 
 const ANTI_SPAM_HOURS = 6;
-const MAX_HUNG_TEXTS = 3; // then push only, so a Twilio outage can't use up this run's 60 seconds
+// Vercel stops a run at 60 seconds. After either limit the rest of the run is push only,
+// and a rider with no push device is tried again in the next run.
+const TEXTING_ENDS_MS = 30_000; // after the run began; one more text can take 8 seconds
+const MAX_UNANSWERED_TEXTS = 3; // in an outage, each one may cost a rider this alert
 const PEAK_UPGRADE_THRESHOLD = 5; // mph — re-notify if peak jumps by this much
 
 export default async function handler(req, res) {
+  const startedAt = Date.now();
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
@@ -115,7 +120,7 @@ export default async function handler(req, res) {
     // 4. Evaluate each alert
     let sent = 0;
     let skipped = 0;
-    let hungTexts = 0;
+    let unansweredTexts = 0;
 
     for (const alert of proAlerts) {
       if (heldUsers.has(alert.user_id)) { skipped++; continue; }
@@ -154,11 +159,16 @@ export default async function handler(req, res) {
       const pushSubs = pushByUser[alert.user_id] || [];
 
       let dispatched = false;
+      let maybeTexted = false;
 
-      if (phone && hungTexts < MAX_HUNG_TEXTS) {
+      const canText = unansweredTexts < MAX_UNANSWERED_TEXTS && Date.now() - startedAt < TEXTING_ENDS_MS;
+      if (phone && canText) {
         const result = await sendSessionAlert({ phone, spotName, message });
         if (result.success) dispatched = true;
-        if (result.reason === 'timeout') hungTexts++;
+        if (result.unanswered) {
+          maybeTexted = true;
+          unansweredTexts++;
+        }
       }
 
       if (!dispatched && pushSubs.length > 0) {
@@ -168,8 +178,8 @@ export default async function handler(req, res) {
         }
       }
 
-      if (dispatched) {
-        sent++;
+      if (dispatched) sent++;
+      if (dispatched || maybeTexted) {
         await sb
           .from('session_alerts')
           .update({
@@ -181,7 +191,7 @@ export default async function handler(req, res) {
       }
     }
 
-    console.log(`[4-session-alerts] Complete — sent=${sent}, skipped=${skipped}, total=${proAlerts.length}`);
+    console.log(`[4-session-alerts] Complete — sent=${sent}, skipped=${skipped}, unanswered texts=${unansweredTexts}, total=${proAlerts.length}`);
 
     // Chain to Stage 5 — Fishing Alerts
     await triggerNextStage('/api/internal/5-fishing-alerts', req, { from: '4-session-alerts' });
