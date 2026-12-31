@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEVICE, net, pairWatch, POSITION, reset, RIDERS, sendAlert, sql, startPairing } from './harness.mjs';
+import { readFileSync } from 'node:fs';
+import { DEVICE, fakeTwilio, net, pairWatch, POSITION, reset, RIDERS, sendAlert, sql, startPairing, stopTwilio } from './harness.mjs';
 
 beforeEach(reset);
-afterEach(() => assert.deepEqual(net.unexpected, []));
+afterEach(() => { stopTwilio(); assert.deepEqual(net.unexpected, []); });
 
 const stored = () => Number(sql('SELECT count(*) FROM emergency_alerts')[0]);
 
@@ -31,6 +32,7 @@ test('impossible positions are refused', async () => {
 });
 
 test('with nobody to notify, the reply is an error and never says sent', async () => {
+  fakeTwilio();
   const token = await pairWatch();
   const res = await sendAlert(token);
   assert.equal(res.code, 409);
@@ -49,11 +51,20 @@ test('a rate limiter outage does not block an alert', async () => {
   const token = await pairWatch();
   process.env.UPSTASH_REDIS_REST_URL = 'https://redis.test';
   process.env.UPSTASH_REDIS_REST_TOKEN = 'fake';
-  net.extra = (url) => (url.hostname === 'redis.test' ? new Response('down', { status: 500 }) : null);
   try {
-    assert.equal((await sendAlert(token)).body.stored, true);
+    for (const answer of [() => new Response('down', { status: 500 }), () => new Promise(() => {})]) {
+      net.extra = (url) => (url.hostname === 'redis.test' ? answer() : null);
+      const start = Date.now();
+      assert.equal((await sendAlert(token)).body.stored, true);
+      assert.ok(Date.now() - start < 2500, `held for ${Date.now() - start} ms`);
+    }
   } finally {
     delete process.env.UPSTASH_REDIS_REST_URL;
     delete process.env.UPSTASH_REDIS_REST_TOKEN;
   }
+});
+
+test('the alert function is allowed longer than a slow text service takes', () => {
+  const { functions } = JSON.parse(readFileSync(new URL('../../vercel.json', import.meta.url)));
+  assert.equal(functions['api/emergency-location.js'].maxDuration, 30);
 });
